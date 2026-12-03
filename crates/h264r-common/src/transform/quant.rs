@@ -70,12 +70,7 @@ const fn pos_class_8x8(idx: usize) -> usize {
 
 /// Forward quantize a 4x4 block (deadzone rounding: `intra = true` uses `1/3`, inter uses `1/6`).
 #[must_use]
-pub fn quant_4x4(
-    coeffs: &[i32; 16],
-    qp: u8,
-    intra: bool,
-    scaling_list: &[u8; 16],
-) -> [i32; 16] {
+pub fn quant_4x4(coeffs: &[i32; 16], qp: u8, intra: bool, scaling_list: &[u8; 16]) -> [i32; 16] {
     let qp_per = (qp / 6) as u32;
     let qp_rem = (qp % 6) as usize;
     let qbits = 15 + qp_per;
@@ -170,12 +165,7 @@ pub fn dequant_chroma_dc_2x2(dc_hadamard: &[i32; 4], qp_c: u8, scale0: u8) -> [i
 
 /// Forward quantize 2x2 chroma DC coefficients after `hadamard_2x2`.
 #[must_use]
-pub fn quant_chroma_dc_2x2(
-    dc_hadamard: &[i32; 4],
-    qp_c: u8,
-    intra: bool,
-    scale0: u8,
-) -> [i32; 4] {
+pub fn quant_chroma_dc_2x2(dc_hadamard: &[i32; 4], qp_c: u8, intra: bool, scale0: u8) -> [i32; 4] {
     let qp_per = (qp_c / 6) as u32;
     let qp_rem = (qp_c % 6) as usize;
     let qbits = 16 + qp_per;
@@ -197,12 +187,7 @@ pub fn quant_chroma_dc_2x2(
 
 /// Forward quantize an 8x8 block (High profile).
 #[must_use]
-pub fn quant_8x8(
-    coeffs: &[i32; 64],
-    qp: u8,
-    intra: bool,
-    scaling_list: &[u8; 64],
-) -> [i32; 64] {
+pub fn quant_8x8(coeffs: &[i32; 64], qp: u8, intra: bool, scaling_list: &[u8; 64]) -> [i32; 64] {
     let qp_per = (qp / 6) as u32;
     let qp_rem = (qp % 6) as usize;
     let qbits = 16 + qp_per;
@@ -250,9 +235,7 @@ mod tests {
 
     #[test]
     fn quant_dequant_4x4_qp0_near_lossless() {
-        let input: [i16; 16] = [
-            10, -5, 3, -1, 8, 2, -4, 6, -3, 7, 1, -2, 4, -6, 5, 0,
-        ];
+        let input: [i16; 16] = [10, -5, 3, -1, 8, 2, -4, 6, -3, 7, 1, -2, 4, -6, 5, 0];
         let fwd = forward_4x4(&input);
         let q = quant_4x4(&fwd, 0, true, &FLAT_SCALING_4X4);
         let dq = dequant_4x4(&q, 0, &FLAT_SCALING_4X4);

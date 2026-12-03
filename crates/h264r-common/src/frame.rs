@@ -333,9 +333,33 @@ impl FrameBuf {
                 v_stride,
                 ..
             } => {
-                copy_and_pad(y, y_stride, w, h, &mut buf.y, buf.coded_width, buf.coded_height);
-                copy_and_pad(u, u_stride, cw, ch, &mut buf.u, c_stride, buf.coded_height / 2);
-                copy_and_pad(v, v_stride, cw, ch, &mut buf.v, c_stride, buf.coded_height / 2);
+                copy_and_pad(
+                    y,
+                    y_stride,
+                    w,
+                    h,
+                    &mut buf.y,
+                    buf.coded_width,
+                    buf.coded_height,
+                );
+                copy_and_pad(
+                    u,
+                    u_stride,
+                    cw,
+                    ch,
+                    &mut buf.u,
+                    c_stride,
+                    buf.coded_height / 2,
+                );
+                copy_and_pad(
+                    v,
+                    v_stride,
+                    cw,
+                    ch,
+                    &mut buf.v,
+                    c_stride,
+                    buf.coded_height / 2,
+                );
             }
             FrameView::Nv12 {
                 y,
@@ -344,7 +368,15 @@ impl FrameBuf {
                 uv_stride,
                 ..
             } => {
-                copy_and_pad(y, y_stride, w, h, &mut buf.y, buf.coded_width, buf.coded_height);
+                copy_and_pad(
+                    y,
+                    y_stride,
+                    w,
+                    h,
+                    &mut buf.y,
+                    buf.coded_width,
+                    buf.coded_height,
+                );
                 let dst_ch = buf.coded_height / 2;
                 for row in 0..ch {
                     let src_row = &uv[row * uv_stride..row * uv_stride + cw * 2];
@@ -364,8 +396,10 @@ impl FrameBuf {
                 for row in ch..dst_ch {
                     let prev_start = (ch - 1) * c_stride;
                     let cur_start = row * c_stride;
-                    buf.u.copy_within(prev_start..prev_start + c_stride, cur_start);
-                    buf.v.copy_within(prev_start..prev_start + c_stride, cur_start);
+                    buf.u
+                        .copy_within(prev_start..prev_start + c_stride, cur_start);
+                    buf.v
+                        .copy_within(prev_start..prev_start + c_stride, cur_start);
                 }
             }
         }

@@ -440,8 +440,10 @@ impl Sps {
         w.write_bit(true); // frame_mbs_only_flag = 1 (progressive)
         w.write_bit(self.direct_8x8_inference_flag);
 
-        let has_crop =
-            self.crop.left != 0 || self.crop.right != 0 || self.crop.top != 0 || self.crop.bottom != 0;
+        let has_crop = self.crop.left != 0
+            || self.crop.right != 0
+            || self.crop.top != 0
+            || self.crop.bottom != 0;
         w.write_bit(has_crop);
         if has_crop {
             w.write_ue(self.crop.left / 2);
@@ -509,11 +511,7 @@ pub(crate) fn parse_scaling_lists(
     Ok(lists)
 }
 
-fn fallback_4x4(
-    i: usize,
-    cur: &[[u8; 16]; 6],
-    sps_fallback: Option<&ScalingLists>,
-) -> [u8; 16] {
+fn fallback_4x4(i: usize, cur: &[[u8; 16]; 6], sps_fallback: Option<&ScalingLists>) -> [u8; 16] {
     match i {
         0 => sps_fallback.map_or(DEFAULT_SCALING_4X4_INTRA, |s| s.scaling_4x4[0]),
         3 => sps_fallback.map_or(DEFAULT_SCALING_4X4_INTER, |s| s.scaling_4x4[3]),
@@ -547,7 +545,11 @@ fn parse_scaling_list_4x4(r: &mut BitReader<'_>) -> Result<([u8; 16], bool)> {
             next_scale = (last_scale + delta + 256) % 256;
             use_default = j == 0 && next_scale == 0;
         }
-        let val = if next_scale == 0 { last_scale } else { next_scale };
+        let val = if next_scale == 0 {
+            last_scale
+        } else {
+            next_scale
+        };
         out[usize::from(ZIGZAG_4X4[j])] = val as u8;
         last_scale = val;
     }
@@ -572,7 +574,11 @@ fn parse_scaling_list_8x8(r: &mut BitReader<'_>) -> Result<([u8; 64], bool)> {
             next_scale = (last_scale + delta + 256) % 256;
             use_default = j == 0 && next_scale == 0;
         }
-        let val = if next_scale == 0 { last_scale } else { next_scale };
+        let val = if next_scale == 0 {
+            last_scale
+        } else {
+            next_scale
+        };
         out[usize::from(ZIGZAG_8X8[j])] = val as u8;
         last_scale = val;
     }

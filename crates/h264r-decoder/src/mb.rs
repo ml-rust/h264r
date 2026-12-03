@@ -208,7 +208,16 @@ pub fn decode_cavlc_slice(
                 });
             }
             for _ in 0..skip_run {
-                decode_skip_mb(mb_addr, sh.slice_type, dpb, ref_l0, ref_l1, cur_qp, frame, state)?;
+                decode_skip_mb(
+                    mb_addr,
+                    sh.slice_type,
+                    dpb,
+                    ref_l0,
+                    ref_l1,
+                    cur_qp,
+                    frame,
+                    state,
+                )?;
                 mb_addr += 1;
             }
             if mb_addr >= total_mbs || !r.more_rbsp_data() {
@@ -223,7 +232,15 @@ pub fn decode_cavlc_slice(
         match sh.slice_type {
             SliceType::I => {
                 decode_i_mb_cavlc(
-                    r, pps, scaling, mb_x, mb_y, mb_type, &mut cur_qp, frame, state,
+                    r,
+                    pps,
+                    scaling,
+                    mb_x,
+                    mb_y,
+                    mb_type,
+                    &mut cur_qp,
+                    frame,
+                    state,
                 )?;
             }
             SliceType::P => {
@@ -241,7 +258,17 @@ pub fn decode_cavlc_slice(
                     )?;
                 } else {
                     decode_p_mb_cavlc(
-                        r, pps, sh, scaling, dpb, ref_l0, mb_x, mb_y, mb_type, &mut cur_qp, frame,
+                        r,
+                        pps,
+                        sh,
+                        scaling,
+                        dpb,
+                        ref_l0,
+                        mb_x,
+                        mb_y,
+                        mb_type,
+                        &mut cur_qp,
+                        frame,
                         state,
                     )?;
                 }
@@ -261,8 +288,19 @@ pub fn decode_cavlc_slice(
                     )?;
                 } else {
                     decode_b_mb_cavlc(
-                        r, pps, sh, scaling, dpb, ref_l0, ref_l1, mb_x, mb_y, mb_type, &mut cur_qp,
-                        frame, state,
+                        r,
+                        pps,
+                        sh,
+                        scaling,
+                        dpb,
+                        ref_l0,
+                        ref_l1,
+                        mb_x,
+                        mb_y,
+                        mb_type,
+                        &mut cur_qp,
+                        frame,
+                        state,
                     )?;
                 }
             }
@@ -558,13 +596,12 @@ fn decode_i_mb_cavlc(
         }
 
         let chroma_mode_u32 = r.read_ue("intra_chroma_pred_mode")?;
-        let chroma_mode = IntraChromaMode::from_u8(chroma_mode_u32 as u8).ok_or(
-            Error::InvalidValue {
+        let chroma_mode =
+            IntraChromaMode::from_u8(chroma_mode_u32 as u8).ok_or(Error::InvalidValue {
                 field: "intra_chroma_pred_mode",
                 value: i64::from(chroma_mode_u32),
                 reason: "must be in 0..=3",
-            },
-        )?;
+            })?;
 
         let cbp_code = r.read_ue("coded_block_pattern")? as usize;
         let cbp = *CBP_INTRA_420.get(cbp_code).ok_or(Error::InvalidValue {
@@ -593,7 +630,7 @@ fn decode_i_mb_cavlc(
                 let mut pred_blk = [0u8; 64];
                 predict_8x8(mode, &ref8, &mut pred_blk, 8);
                 for row in 0..8 {
-                    frame.y[(py + row) * y_stride + px.. (py + row) * y_stride + px + 8]
+                    frame.y[(py + row) * y_stride + px..(py + row) * y_stride + px + 8]
                         .copy_from_slice(&pred_blk[row * 8..row * 8 + 8]);
                 }
                 if (cbp_luma & (1 << blk8)) != 0 {
@@ -623,7 +660,8 @@ fn decode_i_mb_cavlc(
                 let bx = mb_x * 4 + usize::from(ox / 4);
                 let by = mb_y * 4 + usize::from(oy / 4);
                 let mode = Intra4x4Mode::from_u8(modes_4x4[blk_idx]).unwrap_or(Intra4x4Mode::Dc);
-                let ref4 = gather_intra_4x4_ref(&frame.y, y_stride, frame.coded_width, px, py, blk_idx);
+                let ref4 =
+                    gather_intra_4x4_ref(&frame.y, y_stride, frame.coded_width, px, py, blk_idx);
                 let mut pred_blk = [0u8; 16];
                 predict_4x4(mode, &ref4, &mut pred_blk, 4);
                 for row in 0..4 {
@@ -653,7 +691,16 @@ fn decode_i_mb_cavlc(
 
         // Chroma prediction & residual.
         reconstruct_intra_chroma_cavlc(
-            r, pps, scaling, mb_x, mb_y, chroma_mode, cbp_chroma, *cur_qp, frame, state,
+            r,
+            pps,
+            scaling,
+            mb_x,
+            mb_y,
+            chroma_mode,
+            cbp_chroma,
+            *cur_qp,
+            frame,
+            state,
         )?;
     } else {
         // Intra_16x16 (mb_type 1..=24).
@@ -663,13 +710,12 @@ fn decode_i_mb_cavlc(
         let cbp_luma = if t >= 12 { 15u8 } else { 0u8 };
 
         let chroma_mode_u32 = r.read_ue("intra_chroma_pred_mode")?;
-        let chroma_mode = IntraChromaMode::from_u8(chroma_mode_u32 as u8).ok_or(
-            Error::InvalidValue {
+        let chroma_mode =
+            IntraChromaMode::from_u8(chroma_mode_u32 as u8).ok_or(Error::InvalidValue {
                 field: "intra_chroma_pred_mode",
                 value: i64::from(chroma_mode_u32),
                 reason: "must be in 0..=3",
-            },
-        )?;
+            })?;
         let qp_delta = r.read_se("mb_qp_delta")?;
         *cur_qp = ((i32::from(*cur_qp) + qp_delta + 52) % 52) as u8;
         state.mb_qp[mb_addr] = *cur_qp;
@@ -722,7 +768,16 @@ fn decode_i_mb_cavlc(
         }
 
         reconstruct_intra_chroma_cavlc(
-            r, pps, scaling, mb_x, mb_y, chroma_mode, cbp_chroma, *cur_qp, frame, state,
+            r,
+            pps,
+            scaling,
+            mb_x,
+            mb_y,
+            chroma_mode,
+            cbp_chroma,
+            *cur_qp,
+            frame,
+            state,
         )?;
     }
 
@@ -1359,7 +1414,16 @@ pub fn deblock_picture(frame: &mut FrameBuf, state: &PictureState, pps: &Pps, sh
                     let p_info = &state.deblock_info[state.b4_idx(bx - 1, by)];
                     let q_info = &state.deblock_info[state.b4_idx(bx, by)];
                     let bs = compute_bs(p_info, q_info, is_mb_edge);
-                    deblock_luma_edge_v(&mut frame.y, y_stride, bx * 4, by * 4, bs, qp_av, alpha, beta);
+                    deblock_luma_edge_v(
+                        &mut frame.y,
+                        y_stride,
+                        bx * 4,
+                        by * 4,
+                        bs,
+                        qp_av,
+                        alpha,
+                        beta,
+                    );
                     if (ex & 1) == 0 {
                         let qp_cb = (chroma_qp(qp_p, pps.chroma_qp_index_offset)
                             + chroma_qp(qp_q, pps.chroma_qp_index_offset)
@@ -1369,8 +1433,26 @@ pub fn deblock_picture(frame: &mut FrameBuf, state: &PictureState, pps: &Pps, sh
                             + chroma_qp(qp_q, pps.second_chroma_qp_index_offset)
                             + 1)
                             >> 1;
-                        deblock_chroma_edge_v(&mut frame.u, c_stride, bx * 2, by * 2, bs, qp_cb, alpha, beta);
-                        deblock_chroma_edge_v(&mut frame.v, c_stride, bx * 2, by * 2, bs, qp_cr, alpha, beta);
+                        deblock_chroma_edge_v(
+                            &mut frame.u,
+                            c_stride,
+                            bx * 2,
+                            by * 2,
+                            bs,
+                            qp_cb,
+                            alpha,
+                            beta,
+                        );
+                        deblock_chroma_edge_v(
+                            &mut frame.v,
+                            c_stride,
+                            bx * 2,
+                            by * 2,
+                            bs,
+                            qp_cr,
+                            alpha,
+                            beta,
+                        );
                     }
                 }
             }
@@ -1393,7 +1475,16 @@ pub fn deblock_picture(frame: &mut FrameBuf, state: &PictureState, pps: &Pps, sh
                     let p_info = &state.deblock_info[state.b4_idx(bx, by - 1)];
                     let q_info = &state.deblock_info[state.b4_idx(bx, by)];
                     let bs = compute_bs(p_info, q_info, is_mb_edge);
-                    deblock_luma_edge_h(&mut frame.y, y_stride, bx * 4, by * 4, bs, qp_av, alpha, beta);
+                    deblock_luma_edge_h(
+                        &mut frame.y,
+                        y_stride,
+                        bx * 4,
+                        by * 4,
+                        bs,
+                        qp_av,
+                        alpha,
+                        beta,
+                    );
                     if (ey & 1) == 0 {
                         let qp_cb = (chroma_qp(qp_p, pps.chroma_qp_index_offset)
                             + chroma_qp(qp_q, pps.chroma_qp_index_offset)
@@ -1403,8 +1494,26 @@ pub fn deblock_picture(frame: &mut FrameBuf, state: &PictureState, pps: &Pps, sh
                             + chroma_qp(qp_q, pps.second_chroma_qp_index_offset)
                             + 1)
                             >> 1;
-                        deblock_chroma_edge_h(&mut frame.u, c_stride, bx * 2, by * 2, bs, qp_cb, alpha, beta);
-                        deblock_chroma_edge_h(&mut frame.v, c_stride, bx * 2, by * 2, bs, qp_cr, alpha, beta);
+                        deblock_chroma_edge_h(
+                            &mut frame.u,
+                            c_stride,
+                            bx * 2,
+                            by * 2,
+                            bs,
+                            qp_cb,
+                            alpha,
+                            beta,
+                        );
+                        deblock_chroma_edge_h(
+                            &mut frame.v,
+                            c_stride,
+                            bx * 2,
+                            by * 2,
+                            bs,
+                            qp_cr,
+                            alpha,
+                            beta,
+                        );
                     }
                 }
             }

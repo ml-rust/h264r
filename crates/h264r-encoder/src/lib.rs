@@ -4,3 +4,14 @@
 //! reconstruction and deblocking with `h264r-decoder` through `h264r-common`.
 
 #![forbid(unsafe_code)]
+
+pub mod cabac_write;
+pub mod cavlc_write;
+pub mod config;
+pub mod cost;
+pub mod encoder;
+pub mod me;
+pub mod rate_control;
+
+pub use config::{EncoderConfig, Packet, RateControl};
+pub use encoder::Encoder;

@@ -11,12 +11,11 @@ categories.workspace = true
 
 [features]
 default = []
-threading = ["dep:rayon"]
+threading = []
 simd = ["h264r-common/simd"]
 
 [dependencies]
 h264r-common = { workspace = true }
-rayon = { workspace = true, optional = true }
 
 [lints]
 workspace = true

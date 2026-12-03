@@ -18,7 +18,12 @@ pub struct IntraChromaRef {
 }
 
 /// Predict an 8x8 chroma block into `dst` (row stride `stride`).
-pub fn predict_chroma_8x8(mode: IntraChromaMode, r: &IntraChromaRef, dst: &mut [u8], stride: usize) {
+pub fn predict_chroma_8x8(
+    mode: IntraChromaMode,
+    r: &IntraChromaRef,
+    dst: &mut [u8],
+    stride: usize,
+) {
     match mode {
         IntraChromaMode::Dc => {
             let s_top0: u16 = r.top[0..4].iter().map(|&v| u16::from(v)).sum();

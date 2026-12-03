@@ -13,6 +13,8 @@ pub mod inter;
 pub mod intra;
 pub mod nal;
 pub mod params;
+#[cfg(feature = "simd")]
+pub mod simd;
 pub mod tables;
 pub mod transform;
 

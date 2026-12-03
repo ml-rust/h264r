@@ -41,11 +41,7 @@ pub fn apply_uni_weight(
     dst_stride: usize,
 ) {
     let shift = u32::from(log2_wd);
-    let round = if log2_wd >= 1 {
-        1i32 << (shift - 1)
-    } else {
-        0
-    };
+    let round = if log2_wd >= 1 { 1i32 << (shift - 1) } else { 0 };
     for r in 0..bh {
         for c in 0..bw {
             let p = i32::from(pred[r * pred_stride + c]);

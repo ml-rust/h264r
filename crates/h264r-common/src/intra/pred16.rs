@@ -33,7 +33,12 @@ pub fn predict_16x16(mode: Intra16x16Mode, r: &Intra16x16Ref, dst: &mut [u8], st
         Intra16x16Mode::Dc => {
             let dc = match (r.has_top, r.has_left) {
                 (true, true) => {
-                    let s: u32 = r.top.iter().chain(r.left.iter()).map(|&v| u32::from(v)).sum();
+                    let s: u32 = r
+                        .top
+                        .iter()
+                        .chain(r.left.iter())
+                        .map(|&v| u32::from(v))
+                        .sum();
                     ((s + 16) >> 5) as u8
                 }
                 (true, false) => {

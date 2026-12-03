@@ -172,7 +172,11 @@ impl Dpb {
             .collect();
 
         if sh.slice_type == crate::slice::SliceType::P {
-            short_refs.sort_by(|&a, &b| self.pics[b].frame_num_wrap.cmp(&self.pics[a].frame_num_wrap));
+            short_refs.sort_by(|&a, &b| {
+                self.pics[b]
+                    .frame_num_wrap
+                    .cmp(&self.pics[a].frame_num_wrap)
+            });
         } else {
             // B-slice L0: POC <= cur_poc descending, then POC > cur_poc ascending.
             let mut past: Vec<usize> = short_refs
@@ -275,7 +279,9 @@ impl Dpb {
             .vui
             .as_ref()
             .and_then(|v| v.bitstream_restriction)
-            .map_or(max_refs.max(4), |(_, buf)| (buf as usize).clamp(max_refs, 16));
+            .map_or(max_refs.max(4), |(_, buf)| {
+                (buf as usize).clamp(max_refs, 16)
+            });
 
         if sh.is_idr {
             if !sh.no_output_of_prior_pics_flag {
@@ -330,12 +336,7 @@ impl Dpb {
             .map_or(if sps.pic_order_cnt_type == 2 { 0 } else { 4 }, |(r, _)| {
                 r as usize
             });
-        while self
-            .pics
-            .iter()
-            .filter(|p| p.needed_for_output)
-            .count()
-            > max_reorder
+        while self.pics.iter().filter(|p| p.needed_for_output).count() > max_reorder
             || self.pics.len() > self.max_dpb_size
         {
             if !self.bump_one() {

@@ -20,12 +20,7 @@ pub struct CabacDecoder<'a> {
 
 impl<'a> CabacDecoder<'a> {
     /// Initialize CABAC decoder from byte-aligned slice data.
-    pub fn new(
-        data: &'a [u8],
-        slice_type: u8,
-        cabac_init_idc: u8,
-        slice_qp: u8,
-    ) -> Result<Self> {
+    pub fn new(data: &'a [u8], slice_type: u8, cabac_init_idc: u8, slice_qp: u8) -> Result<Self> {
         if data.len() < 2 {
             return Err(Error::UnexpectedEof {
                 field: "cabac_init",

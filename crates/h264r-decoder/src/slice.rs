@@ -193,11 +193,7 @@ impl SliceHeader {
         let frame_num_bits = sps.log2_max_frame_num_minus4 + 4;
         let frame_num = r.read_bits(frame_num_bits, "frame_num")?;
 
-        let idr_pic_id = if is_idr {
-            r.read_ue("idr_pic_id")?
-        } else {
-            0
-        };
+        let idr_pic_id = if is_idr { r.read_ue("idr_pic_id")? } else { 0 };
 
         let mut pic_order_cnt_lsb = 0u32;
         let mut delta_pic_order_cnt_bottom = 0i32;
@@ -300,20 +296,19 @@ impl SliceHeader {
             }
         }
 
-        let cabac_init_idc =
-            if pps.entropy_coding_mode_flag && slice_type != SliceType::I {
-                let idc = r.read_ue("cabac_init_idc")?;
-                if idc > 2 {
-                    return Err(Error::InvalidValue {
-                        field: "cabac_init_idc",
-                        value: i64::from(idc),
-                        reason: "must be in 0..=2",
-                    });
-                }
-                idc as u8
-            } else {
-                0
-            };
+        let cabac_init_idc = if pps.entropy_coding_mode_flag && slice_type != SliceType::I {
+            let idc = r.read_ue("cabac_init_idc")?;
+            if idc > 2 {
+                return Err(Error::InvalidValue {
+                    field: "cabac_init_idc",
+                    value: i64::from(idc),
+                    reason: "must be in 0..=2",
+                });
+            }
+            idc as u8
+        } else {
+            0
+        };
 
         let slice_qp_delta = r.read_se("slice_qp_delta")?;
         let slice_qp_i32 = 26 + i32::from(pps.pic_init_qp_minus26) + slice_qp_delta;
@@ -434,7 +429,9 @@ fn parse_pred_weight_table(
         offset: 0,
     };
 
-    let parse_list = |r: &mut BitReader<'_>, count: u8| -> Result<Vec<(WeightParam, WeightParam, WeightParam)>> {
+    let parse_list = |r: &mut BitReader<'_>,
+                      count: u8|
+     -> Result<Vec<(WeightParam, WeightParam, WeightParam)>> {
         let mut list = Vec::with_capacity(usize::from(count));
         for _ in 0..count {
             let luma = if r.read_bit("luma_weight_flag")? {
@@ -465,7 +462,11 @@ fn parse_pred_weight_table(
     };
 
     let l0 = parse_list(r, num_l0)?;
-    let l1 = if is_b { parse_list(r, num_l1)? } else { Vec::new() };
+    let l1 = if is_b {
+        parse_list(r, num_l1)?
+    } else {
+        Vec::new()
+    };
     Ok(PredWeightTable {
         luma_log2_wd: luma_wd as u8,
         chroma_log2_wd: chroma_wd as u8,
