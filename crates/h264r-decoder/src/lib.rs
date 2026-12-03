@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cabac;
+pub mod cabac_mb;
 pub mod cavlc;
 pub mod decoder;
 pub mod dpb;

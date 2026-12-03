@@ -10,6 +10,8 @@ use h264r_common::nal::avcc::AvccConfig;
 use h264r_common::nal::{NalUnit, NalUnitType};
 use h264r_common::params::{Pps, Sps};
 
+use crate::cabac::CabacDecoder;
+use crate::cabac_mb::decode_cabac_slice;
 use crate::dpb::{Dpb, DpbPicture, RefStatus};
 use crate::mb::{PictureState, deblock_picture, decode_cavlc_slice};
 use crate::slice::{SliceHeader, SliceType};
@@ -131,28 +133,26 @@ impl Decoder {
             .ok_or(Error::MissingParameterSet {
                 kind: "PPS",
                 id: pps_id,
-            })?
-            .clone();
+            })?;
         let sps = self
             .sps_map
             .get(&pps.sps_id)
             .ok_or(Error::MissingParameterSet {
                 kind: "SPS",
                 id: pps.sps_id,
-            })?
-            .clone();
+            })?;
 
         let mut r = BitReader::new(&nal.rbsp);
-        let sh = SliceHeader::parse(&mut r, nal.header, &sps, &pps)?;
+        let sh = SliceHeader::parse(&mut r, nal.header, sps, pps)?;
 
-        let cur_poc = self.dpb.compute_poc(&sps, &sh);
+        let cur_poc = self.dpb.compute_poc(sps, &sh);
         let ref_l0 = if matches!(sh.slice_type, SliceType::P | SliceType::B) {
-            self.dpb.build_ref_list_l0(&sps, &sh, cur_poc)
+            self.dpb.build_ref_list_l0(sps, &sh, cur_poc)
         } else {
             Vec::new()
         };
         let ref_l1 = if sh.slice_type == SliceType::B {
-            self.dpb.build_ref_list_l1(&sps, &sh, cur_poc, &ref_l0)
+            self.dpb.build_ref_list_l1(sps, &sh, cur_poc, &ref_l0)
         } else {
             Vec::new()
         };
@@ -171,26 +171,24 @@ impl Decoder {
         );
 
         if pps.entropy_coding_mode_flag {
-            // Byte-align before CABAC slice data.
+            // Byte-align before CABAC slice data (consumes cabac_alignment_one_bit padding).
             r.align_to_byte("cabac_alignment_one_bit")?;
             let bytes = r.remaining_aligned_bytes("cabac_slice_data")?;
-            let _cabac = crate::cabac::CabacDecoder::new(
+            let mut cabac = CabacDecoder::new(
                 bytes,
                 sh.slice_type.to_code() as u8,
                 sh.cabac_init_idc,
                 sh.slice_qp_y,
             )?;
-            return Err(Error::Unsupported {
-                feature: "entropy_coding_mode_flag",
-                value: 1,
-                reason: "CABAC macroblock syntax decode is wired next; arithmetic core ready",
-            });
+            decode_cabac_slice(
+                &mut cabac, sps, pps, &sh, &self.dpb, &ref_l0, &mut frame, &mut state,
+            )?;
+        } else {
+            decode_cavlc_slice(
+                &mut r, sps, pps, &sh, &self.dpb, &ref_l0, &ref_l1, &mut frame, &mut state,
+            )?;
         }
-
-        decode_cavlc_slice(
-            &mut r, &sps, &pps, &sh, &self.dpb, &ref_l0, &ref_l1, &mut frame, &mut state,
-        )?;
-        deblock_picture(&mut frame, &state, &pps, &sh);
+        deblock_picture(&mut frame, &state, pps, &sh);
 
         let dpb_pic = DpbPicture {
             frame,
@@ -202,7 +200,7 @@ impl Decoder {
             mv_l0: state.mv_l0,
             ref_poc_l0: state.ref_poc_l0,
         };
-        self.dpb.insert_picture(&sps, &sh, dpb_pic)?;
+        self.dpb.insert_picture(sps, &sh, dpb_pic)?;
         Ok(())
     }
 }
