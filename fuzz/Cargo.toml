@@ -1,0 +1,42 @@
+[package]
+name = "h264r-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+h264r-common = { path = "../crates/h264r-common" }
+h264r-decoder = { path = "../crates/h264r-decoder" }
+h264r = { path = "../crates/h264r", features = ["decoder"] }
+
+[[bin]]
+name = "nal_parse"
+path = "fuzz_targets/nal_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sps_pps_parse"
+path = "fuzz_targets/sps_pps_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "slice_decode"
+path = "fuzz_targets/slice_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_decode"
+path = "fuzz_targets/stream_decode.rs"
+test = false
+doc = false
+bench = false
