@@ -49,6 +49,20 @@ pub fn forward_4x4(input: &[i16; 16]) -> [i32; 16] {
 /// Output residuals are right-shifted by 6 with rounding `(x + 32) >> 6`.
 #[must_use]
 pub fn inverse_4x4(coeffs: &[i32; 16]) -> [i16; 16] {
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::inverse_4x4(coeffs)
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        inverse_4x4_scalar(coeffs)
+    }
+}
+
+/// Scalar reference implementation of [`inverse_4x4`].
+#[cfg_attr(feature = "simd", allow(dead_code))]
+#[must_use]
+pub(crate) fn inverse_4x4_scalar(coeffs: &[i32; 16]) -> [i16; 16] {
     let mut tmp = [0i32; 16];
     // Horizontal pass.
     for row in 0..4 {
@@ -92,10 +106,23 @@ pub fn inverse_4x4(coeffs: &[i32; 16]) -> [i16; 16] {
 
 /// Add a 4x4 residual block to a predicted 4x4 region in-place, clamping to `0..=255`.
 pub fn add_residual_4x4(dst: &mut [u8], stride: usize, residual: &[i16; 16]) {
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::add_residual_4x4(dst, stride, residual);
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        add_residual_4x4_scalar(dst, stride, residual);
+    }
+}
+
+/// Scalar reference implementation of [`add_residual_4x4`].
+#[cfg_attr(feature = "simd", allow(dead_code))]
+pub(crate) fn add_residual_4x4_scalar(dst: &mut [u8], stride: usize, residual: &[i16; 16]) {
     for row in 0..4 {
         let row_slice = &mut dst[row * stride..row * stride + 4];
         for col in 0..4 {
-            let sum = i16::from(row_slice[col]) + residual[row * 4 + col];
+            let sum = i16::from(row_slice[col]).saturating_add(residual[row * 4 + col]);
             row_slice[col] = sum.clamp(0, 255) as u8;
         }
     }

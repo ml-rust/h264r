@@ -10,6 +10,11 @@ pub fn sad_block(
     bw: usize,
     bh: usize,
 ) -> u32 {
+    #[cfg(feature = "simd")]
+    if bw == 16 && bh == 16 {
+        return h264r_common::simd::sad_16x16(src, src_stride, pred, pred_stride);
+    }
+
     let mut sum = 0u32;
     for r in 0..bh {
         let s = &src[r * src_stride..r * src_stride + bw];
@@ -46,6 +51,18 @@ pub fn ssd_block(
 /// 4x4 Hadamard Sum of Absolute Transformed Differences (SATD).
 #[must_use]
 pub fn satd_4x4(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> u32 {
+    #[cfg(feature = "simd")]
+    {
+        h264r_common::simd::satd_4x4(src, src_stride, pred, pred_stride)
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        satd_4x4_scalar(src, src_stride, pred, pred_stride)
+    }
+}
+
+#[cfg(not(feature = "simd"))]
+fn satd_4x4_scalar(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> u32 {
     let mut tmp = [[0i32; 4]; 4];
     for r in 0..4 {
         let s = &src[r * src_stride..r * src_stride + 4];
