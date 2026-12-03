@@ -4,7 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use h264r::{AvccConfig, ColorFacts, Config, Decoder, Encoder, FrameView, Profile, RateControl};
+use h264r_common::bits::BitReader;
 use h264r_common::nal::NalUnit;
+use h264r_common::nal::annexb::split_annexb;
 use h264r_common::params::Pps;
 
 fn make_gradient_i420(w: usize, h: usize, phase: u8) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -213,6 +215,118 @@ fn cabac_profile_pps_flag_and_pskip_roundtrip() {
                 enc_r.to_i420_bytes(),
                 "CABAC/CAVLC skip roundtrip mismatch at frame {idx} profile={profile:?}"
             );
+        }
+    }
+}
+
+fn make_textured_i420(w: usize, h: usize, phase: u8, mixed: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut y = vec![0u8; w * h];
+    for r in 0..h {
+        for c in 0..w {
+            let mb_x = c / 16;
+            let mb_y = r / 16;
+            if mixed && (mb_x + mb_y) % 2 == 1 {
+                y[r * w + c] = 128;
+            } else {
+                let d = (r + c + usize::from(phase) * 3) % 12;
+                let v = if d < 6 {
+                    20 + d * 38
+                } else {
+                    20 + (11 - d) * 38
+                };
+                y[r * w + c] = v as u8;
+            }
+        }
+    }
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let mut u = vec![0u8; cw * ch];
+    let mut v = vec![0u8; cw * ch];
+    for r in 0..ch {
+        for c in 0..cw {
+            u[r * cw + c] = ((r * 5 + c * 7 + usize::from(phase) * 11) % 160 + 48) as u8;
+            v[r * cw + c] = ((210usize.saturating_sub(r * 4 + c * 6) + usize::from(phase) * 9)
+                % 160
+                + 48) as u8;
+        }
+    }
+    (y, u, v)
+}
+
+fn parse_cavlc_idr_first_mb_type(annexb_pkt: &[u8]) -> u32 {
+    let nals = split_annexb(annexb_pkt);
+    let idr = NalUnit::parse(nals[2]).unwrap();
+    let mut r = BitReader::new(&idr.rbsp);
+    let _ = r.read_ue("first_mb_in_slice").unwrap();
+    let _ = r.read_ue("slice_type").unwrap();
+    let _ = r.read_ue("pps_id").unwrap();
+    let _ = r.read_bits(4, "frame_num").unwrap();
+    let _ = r.read_ue("idr_pic_id").unwrap();
+    let _ = r.read_bits(6, "pic_order_cnt_lsb").unwrap();
+    let _ = r.read_bit("no_output_of_prior_pics_flag").unwrap();
+    let _ = r.read_bit("long_term_reference_flag").unwrap();
+    let _ = r.read_se("slice_qp_delta").unwrap();
+    let _ = r.read_ue("disable_deblocking_filter_idc").unwrap();
+    let _ = r.read_se("slice_alpha_c0_offset_div2").unwrap();
+    let _ = r.read_se("slice_beta_offset_div2").unwrap();
+    r.read_ue("mb_type").unwrap()
+}
+
+#[test]
+fn intra_4x4_roundtrip_across_profiles_and_qps() {
+    for mixed in [false, true] {
+        for profile in [Profile::High, Profile::Main, Profile::ConstrainedBaseline] {
+            for qp in [0u8, 18, 32] {
+                let w = 64usize;
+                let h = 48usize;
+                let mut cfg = Config::new(w as u32, h as u32);
+                cfg.profile = profile;
+                cfg.rate_control = RateControl::Cqp(qp);
+                cfg.gop_length = 4;
+
+                let mut enc = Encoder::new(cfg).unwrap();
+                let mut dec = Decoder::new();
+                let mut recons = Vec::new();
+
+                for f in 0..3u8 {
+                    let (y, u, v) = make_textured_i420(w, h, f, mixed);
+                    let view = FrameView::I420 {
+                        width: w as u32,
+                        height: h as u32,
+                        y: &y,
+                        y_stride: w,
+                        u: &u,
+                        u_stride: w / 2,
+                        v: &v,
+                        v_stride: w / 2,
+                    };
+                    enc.send(view, i64::from(f)).unwrap();
+                    recons.push(enc.last_reconstructed_frame().unwrap().clone());
+                    let pkt = enc.receive().unwrap();
+                    if f == 0 && profile == Profile::ConstrainedBaseline {
+                        assert_eq!(
+                            parse_cavlc_idr_first_mb_type(&pkt.data),
+                            0,
+                            "expected Intra_4x4 (mb_type=0) for textured MB 0 at qp={qp}"
+                        );
+                    }
+                    dec.send(&pkt.data).unwrap();
+                }
+                dec.flush();
+
+                let mut decoded = Vec::new();
+                while let Some(frame) = dec.receive() {
+                    decoded.push(frame);
+                }
+                assert_eq!(decoded.len(), 3);
+                for (idx, (dec_f, enc_r)) in decoded.iter().zip(recons.iter()).enumerate() {
+                    assert_eq!(
+                        dec_f.to_i420_bytes(),
+                        enc_r.to_i420_bytes(),
+                        "Intra_4x4 roundtrip mismatch at frame {idx} mixed={mixed} profile={profile:?} qp={qp}"
+                    );
+                }
+            }
         }
     }
 }

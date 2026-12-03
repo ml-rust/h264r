@@ -11,6 +11,8 @@ pub mod cavlc_write;
 pub mod config;
 pub mod cost;
 pub mod encoder;
+pub mod intra4x4;
+mod mb;
 pub mod me;
 pub mod rate_control;
 
