@@ -25,5 +25,5 @@ shellcheck scripts/ci/*.sh
 - Keep every crate `#![forbid(unsafe_code)]` with zero C dependencies.
 - Keep source files under ~1000 lines.
 - Return typed `Result` errors in library code. Never panic or index unchecked on bitstream input.
-- Update `AGENTS.md`'s `Implemented vs roadmap` table and `CHANGELOG.md` in the same change as any capability change.
+- Update `CHANGELOG.md` in the same change as any user-visible change.
 - Never commit media files or conformance bitstreams.
