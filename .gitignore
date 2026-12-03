@@ -1,6 +1,7 @@
 /target
 Cargo.lock
 .cargo/config.toml
+.claude/
 /fuzz/target
 /fuzz/artifacts
 /fuzz/corpus
