@@ -15,12 +15,16 @@ default = []
 decoder = ["dep:h264r-decoder"]
 encoder = ["dep:h264r-encoder"]
 threading = ["h264r-decoder?/threading", "h264r-encoder?/threading"]
-simd = ["h264r-common/simd"]
+simd = ["h264r-common/simd", "h264r-decoder?/simd", "h264r-encoder?/simd"]
 
 [dependencies]
 h264r-common = { workspace = true }
 h264r-decoder = { workspace = true, optional = true }
 h264r-encoder = { workspace = true, optional = true }
+
+[[example]]
+name = "quality_report"
+required-features = ["encoder", "decoder"]
 
 [lints]
 workspace = true

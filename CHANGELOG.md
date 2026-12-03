@@ -4,6 +4,8 @@ All user-visible changes to `h264r` are documented here.
 
 ## [Unreleased]
 
+- `h264r-common`, `h264r-encoder`: add safe `fearless_simd` kernels (`sad_16x16`, `satd_4x4`, `inverse_4x4`, `add_residual_4x4`) behind the `simd` feature, matching scalar output bit for bit across `Level::new()` and `Level::fallback()`.
+- `h264r`: add `quality_report` example (Y/U/V PSNR, 8x8 Y-SSIM, bitrate across High/Main/Constrained Baseline and `--bench` mode) and `scripts/bench/{quality_report,perf_report}.sh`.
 - `h264r`, `fuzz/`: add 4 `cargo-fuzz` targets (`nal_parse`, `sps_pps_parse`, `slice_decode`, `stream_decode`), deterministic bitstream mutation safety test (`hardening`), `ffmpeg` I/P cross-decode oracle (`ffmpeg_oracle`), and `H264R_CONFORMANCE_DIR` JVT sweep harness (`conformance`) with `scripts/conformance/fetch_h264.sh`.
 - `h264r-encoder`: add `Intra_4x4` SATD+RD mode decision (`intra4x4`) across CAVLC and CABAC I-slice paths.
 - `h264r-common`: complete ITU-T H.264 Tables 9-12..9-33 CABAC context initialization for I/P/B slices and add `BitWriter::align_to_byte_ones`.

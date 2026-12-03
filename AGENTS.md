@@ -40,8 +40,8 @@ This table is the single source of truth on what works. NEVER describe a roadmap
 | Round-trip & determinism tests | `h264r` | Encoder recon == decoder output byte-for-byte across QP 0–51, High/Main (CABAC) & Constrained Baseline (CAVLC), odd sizes, NV12/I420, `avcC`, CQP/CRF/ABR, `threads=1 == threads=4` | Implemented |
 | JVT conformance & fuzz harnesses | `h264r`, `fuzz/` | `H264R_CONFORMANCE_DIR` YUV/MD5 sweep harness (`conformance`), mutation safety (`hardening`), `scripts/conformance/fetch_h264.sh`, and 4 `cargo-fuzz` targets (`nal_parse`, `sps_pps_parse`, `slice_decode`, `stream_decode`) implemented; JVT media sweep runs when `H264R_CONFORMANCE_DIR` is populated | Implemented |
 | Cross-decode with `ffmpeg` oracle | `h264r` | `h264r` vs `ffmpeg` byte-exact I/P decode check across High, Main, and Constrained Baseline (`48x32` and `50x34`, QP 0/18/36/51); B-frame oracle coverage pending | Partial |
-| Optional safe SIMD kernels | `simd` | `fearless_simd` level detection wired; vectorized kernels pending | Roadmap |
-| x264 quality/size report & instruction/alloc benches | benchmarks | PSNR/SSIM/bitrate report; instruction and allocation counts | Roadmap |
+| Optional safe SIMD kernels | `simd` | `fearless_simd` v1.3 safe kernels (`sad_16x16`, `satd_4x4`, `inverse_4x4`, `add_residual_4x4`) wired behind `simd` feature, matching scalar output bit-for-bit across `Level::new()` and `Level::fallback()` | Implemented |
+| x264 quality/size report & instruction/alloc benches | benchmarks | `examples/quality_report.rs` (Y/U/V PSNR, 8x8 Y-SSIM, bitrate, `--bench`), `scripts/bench/quality_report.sh` (optional `x264` comparison), and `scripts/bench/perf_report.sh` (`perf stat -e instructions:u`); allocation-count bench pending | Partial |
 
 Update this table in the same change that implements a capability.
 
@@ -53,4 +53,4 @@ Update this table in the same change that implements a capability.
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps`
 - `cargo fmt --all --check`
 - `cargo deny --exclude-dev check`
-- `shellcheck scripts/ci/*.sh`
+- `shellcheck scripts/ci/*.sh scripts/bench/*.sh`
