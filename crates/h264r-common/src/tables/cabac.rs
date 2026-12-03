@@ -1,5 +1,7 @@
 //! ITU-T H.264 CABAC arithmetic coding and context initialization tables (Clause 9.3).
 
+use crate::tables::cabac_init::CABAC_CONTEXT_INIT;
+
 /// Total number of CABAC contexts in ITU-T H.264 progressive 4:2:0 (0..=459).
 pub const NUM_CABAC_CONTEXTS: usize = 460;
 
@@ -120,147 +122,39 @@ pub const TRANS_IDX_MPS: [u8; 64] = [
     51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 62, 63,
 ];
 
-/// Core CABAC `(m, n)` context initialization pairs for I slices (ctxIdx 0..=459, ITU-T H.264 Tables 9-12..9-33).
-///
-/// Unused indices for I slices hold `(0, 0)`.
-pub const CABAC_INIT_I: [(i8, i8); 105] = [
-    // ctxIdx 0..11: mb_type (I)
-    (20, -15),
-    (2, 54),
-    (3, 74),
-    (20, -15),
-    (2, 54),
-    (3, 74),
-    (-28, 127),
-    (-23, 104),
-    (-6, 53),
-    (-1, 54),
-    (7, 51),
-    // ctxIdx 11..24: mb_skip_flag / mb_type (P) - unused in I
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    // ctxIdx 24..40: mb_skip_flag / mb_type (B) - unused in I
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    // ctxIdx 40..54: mvd - unused in I
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    // ctxIdx 54..60: ref_idx - unused in I
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    (0, 0),
-    // ctxIdx 60..64: mb_qp_delta
-    (0, 41),
-    (0, 63),
-    (0, 63),
-    (0, 63),
-    // ctxIdx 64..68: intra_chroma_pred_mode
-    (-9, 83),
-    (4, 86),
-    (0, 97),
-    (-7, 72),
-    // ctxIdx 68..70: prev_intra4x4_pred_mode_flag, rem_intra4x4_pred_mode
-    (13, 52),
-    (4, 55),
-    // ctxIdx 70..73: mb_field_decoding_flag
-    (0, 45),
-    (15, 15),
-    (7, 51),
-    // ctxIdx 73..85: coded_block_pattern
-    (12, 42),
-    (-1, 44),
-    (11, 44),
-    (-2, 57),
-    (0, 45),
-    (0, 63),
-    (0, 63),
-    (0, 63),
-    (11, 51),
-    (18, 45),
-    (2, 70),
-    (22, 46),
-    // ctxIdx 85..105: coded_block_flag (cat 0..4)
-    (-17, 123),
-    (-5, 102),
-    (-1, 101),
-    (-3, 108),
-    (-17, 123),
-    (-5, 102),
-    (-1, 101),
-    (-3, 108),
-    (-17, 123),
-    (-5, 102),
-    (-1, 101),
-    (-3, 108),
-    (-17, 123),
-    (-5, 102),
-    (-1, 101),
-    (-3, 108),
-    (-17, 123),
-    (-5, 102),
-    (-1, 101),
-    (-3, 108),
-];
-
 /// Initialize all 460 CABAC context models for a slice.
 ///
-/// Uses the exact ITU-T H.264 Clause 9.3.1.1 formula `CabacCtx::init(m, n, slice_qp)`.
+/// Uses the exact ITU-T H.264 Clause 9.3.1.1 formula `CabacCtx::init(m, n, slice_qp)`
+/// over [`CABAC_CONTEXT_INIT`]: column `0` for I slices (`slice_type == 2`), and
+/// `1 + cabac_init_idc.min(2)` for P/B slices.
 #[must_use]
 pub fn init_cabac_contexts(
     slice_type: u8,
     cabac_init_idc: u8,
     slice_qp: u8,
 ) -> [CabacCtx; NUM_CABAC_CONTEXTS] {
-    let mut ctx = [CabacCtx::init(0, 64, slice_qp); NUM_CABAC_CONTEXTS];
-    let _ = (slice_type, cabac_init_idc);
-    for (i, &(m, n)) in CABAC_INIT_I.iter().enumerate() {
-        if m != 0 || n != 0 {
-            ctx[i] = CabacCtx::init(m, n, slice_qp);
-        }
+    let col = if slice_type == 2 {
+        0
+    } else {
+        1 + usize::from(cabac_init_idc.min(2))
+    };
+    let mut ctx = [CabacCtx::default(); NUM_CABAC_CONTEXTS];
+    for (slot, entry) in ctx.iter_mut().zip(CABAC_CONTEXT_INIT.iter()) {
+        let (m, n) = entry[col];
+        *slot = CabacCtx::init(m, n, slice_qp);
     }
-    // High-profile transform_size_8x8_flag contexts (ctxIdx 399..402).
-    ctx[399] = CabacCtx::init(-3, 56, slice_qp);
-    ctx[400] = CabacCtx::init(-6, 76, slice_qp);
-    ctx[401] = CabacCtx::init(-5, 96, slice_qp);
     ctx
 }
+
+/// Table 9-43: `ctxIdxInc` for `significant_coeff_flag` on 8x8 frame blocks (`ctxBlockCat == 5`).
+pub const SIG_8X8_CTX: [usize; 63] = [
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
+    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 10, 14, 10, 9, 11,
+    12, 13, 11, 14, 10,
+];
+
+/// Table 9-43: `ctxIdxInc` for `last_significant_coeff_flag` on 8x8 blocks (`ctxBlockCat == 5`).
+pub const LAST_8X8_CTX: [usize; 63] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4,
+    4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+];

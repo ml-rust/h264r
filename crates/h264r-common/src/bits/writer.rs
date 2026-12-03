@@ -119,6 +119,13 @@ impl BitWriter {
         }
     }
 
+    /// Align to the next byte boundary by writing `1` bits (`cabac_alignment_one_bit`).
+    pub fn align_to_byte_ones(&mut self) {
+        while self.bits_in_current != 0 {
+            self.write_bit(true);
+        }
+    }
+
     /// Write raw bytes (must be byte-aligned, otherwise pads with zero bits first).
     pub fn write_bytes(&mut self, data: &[u8]) {
         if self.bits_in_current != 0 {
