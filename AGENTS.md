@@ -34,10 +34,10 @@ This table is the single source of truth on what works. NEVER describe a roadmap
 | --- | --- | --- | --- |
 | Workspace, CI, lints, patent notice | workspace | `forbid(unsafe_code)`, `deny.toml`, `clippy.toml`, `PATENTS.md`, CI scripts | Implemented |
 | Shared codec core (`h264r-common`) | `h264r-common` | Bit I/O, RBSP, NAL/Annex B/`avcC`, SPS/PPS/VUI/SEI, CAVLC/CABAC tables, 4x4 & 8x8 transforms, Hadamard, quant/dequant, intra 4x4/8x8/16x16/chroma, inter luma/chroma/weighted, deblock | Implemented |
-| Decoder (`h264r-decoder`) | `h264r-decoder` | Slice header, CAVLC I/P/B decode, DPB/POC 0/1/2, MMCO & ref list mod, High 8x8 CAVLC, named refusals; CABAC arithmetic core implemented, CABAC MB syntax pending | Partial |
-| Encoder (`h264r-encoder`) | `h264r-encoder` | High (default) & Constrained Baseline; Intra_16x16 SATD + P_16x16 hex/subpel ME + P_Skip; CAVLC & CABAC arithmetic core; shared in-loop recon/deblock; CQP/CRF/ABR; forced IDR; deterministic `rayon` row ME; B-frame lookahead & CABAC MB syntax pending | Partial |
+| Decoder (`h264r-decoder`) | `h264r-decoder` | Slice header, CAVLC I/P/B decode, CABAC I/P decode (`I_16x16`, `I_4x4`, `I_8x8`, `I_PCM`, `P_Skip`, `P_16x16`, `P_16x8`, `P_8x16`, `P_8x8`, I-in-P), DPB/POC 0/1/2, MMCO & ref list mod, High 8x8, named refusals; CABAC B-slice MB syntax pending | Partial |
+| Encoder (`h264r-encoder`) | `h264r-encoder` | High (default, CABAC), Main (CABAC), & Constrained Baseline (CAVLC); Intra_16x16 SATD + P_16x16 hex/subpel ME + P_Skip; CAVLC & CABAC I/P writers; shared in-loop recon/deblock; CQP/CRF/ABR; forced IDR; deterministic `rayon` row ME; Intra_4x4/8x8 RDO & B-frame lookahead pending | Partial |
 | Public facade (`h264r`) | `h264r` | `Encoder`, `Decoder`, zero-copy `FrameView` (NV12/I420), `Config`, `Packet`, `ColorFacts`, typed `Error` | Implemented |
-| Round-trip & determinism tests | `h264r` | Encoder recon == decoder output byte-for-byte across QP 0–51, High & Constrained Baseline, odd sizes, NV12/I420, `avcC`, CQP/CRF/ABR, `threads=1 == threads=4` | Implemented |
+| Round-trip & determinism tests | `h264r` | Encoder recon == decoder output byte-for-byte across QP 0–51, High/Main (CABAC) & Constrained Baseline (CAVLC), odd sizes, NV12/I420, `avcC`, CQP/CRF/ABR, `threads=1 == threads=4` | Implemented |
 | JVT conformance & fuzz harnesses | `h264r-decoder`, `fuzz/` | Byte-exact JVT reference YUV sweep, `cargo fuzz` targets | Roadmap |
 | Cross-decode with `ffmpeg` oracle | `h264r` | `h264r` vs `ffmpeg` byte-exact decode check across profiles and B-frames | Roadmap |
 | Optional safe SIMD kernels | `simd` | `fearless_simd` level detection wired; vectorized kernels pending | Roadmap |

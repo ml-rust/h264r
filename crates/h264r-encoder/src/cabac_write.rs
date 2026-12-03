@@ -81,6 +81,72 @@ impl CabacEncoder {
         }
     }
 
+    /// Encode a truncated unary (`TU`) value `val <= c_max` using `ctx_for_bin(bin_idx)`.
+    pub fn encode_tu(&mut self, val: u32, c_max: u32, mut ctx_for_bin: impl FnMut(u32) -> usize) {
+        let v = val.min(c_max);
+        for bin_idx in 0..v {
+            self.encode_decision(ctx_for_bin(bin_idx), 1);
+        }
+        if v < c_max {
+            self.encode_decision(ctx_for_bin(v), 0);
+        }
+    }
+
+    fn encode_eg_bypass(&mut self, mut suf: u32, mut k: u32) {
+        while suf >= (1u32 << k) {
+            self.encode_bypass(1);
+            suf -= 1u32 << k;
+            k += 1;
+        }
+        self.encode_bypass(0);
+        for shift in (0..k).rev() {
+            self.encode_bypass(((suf >> shift) & 1) as u8);
+        }
+    }
+
+    /// Encode signed UEG0 (`k = 0`, `uCoff = 9`, e.g. `mvd_l0`) per Clause 9.3.2.3.
+    pub fn encode_ueg0(&mut self, val: i32, ctx_base: usize, ctx_inc0: usize) {
+        let mag = val.unsigned_abs();
+        let prefix = mag.min(9);
+        self.encode_tu(prefix, 9, |bin| {
+            ctx_base
+                + match bin {
+                    0 => ctx_inc0,
+                    1 => 3,
+                    2 => 4,
+                    3 => 5,
+                    _ => 6,
+                }
+        });
+        if mag == 0 {
+            return;
+        }
+        if mag >= 9 {
+            self.encode_eg_bypass(mag - 9, 0);
+        }
+        self.encode_bypass(u8::from(val < 0));
+    }
+
+    /// Encode unsigned UEG3 (`k = 3`, `uCoff = 14`, e.g. `coeff_abs_level_minus1`, Clause 9.3.2.3).
+    pub fn encode_ueg3(&mut self, val: u32, ctx_bin0: usize, ctx_bin_gt0: usize) {
+        let prefix = val.min(14);
+        self.encode_tu(
+            prefix,
+            14,
+            |bin| if bin == 0 { ctx_bin0 } else { ctx_bin_gt0 },
+        );
+        if val >= 14 {
+            self.encode_eg_bypass(val - 14, 3);
+        }
+    }
+
+    /// Encode an unsigned `bits`-bit FL syntax element (`ctx_idx`, LSB first, Clause 9.3.2.4).
+    pub fn encode_fl(&mut self, val: u32, bits: u8, ctx_idx: usize) {
+        for i in 0..bits.min(31) {
+            self.encode_decision(ctx_idx, ((val >> i) & 1) as u8);
+        }
+    }
+
     /// Consume the encoder and return the byte-aligned CABAC slice payload.
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {

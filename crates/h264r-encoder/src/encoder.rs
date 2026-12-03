@@ -17,7 +17,7 @@ use h264r_common::nal::annexb::{write_annexb, write_length_prefixed};
 use h264r_common::nal::avcc::AvccConfig;
 use h264r_common::nal::{NalHeader, NalUnit, NalUnitType};
 use h264r_common::params::sps::CropRect;
-use h264r_common::params::{Pps, ScalingLists, Sps, Vui};
+use h264r_common::params::{Pps, Profile, ScalingLists, Sps, Vui};
 use h264r_common::tables::cavlc::CBP_INTER_420;
 use h264r_common::tables::scan::{BLOCK_4X4_XY, FLAT_SCALING_4X4, ZIGZAG_4X4, chroma_qp};
 use h264r_common::transform::dct4::{add_residual_4x4, forward_4x4, inverse_4x4};
@@ -99,7 +99,7 @@ impl Encoder {
         let pps = Pps {
             id: 0,
             sps_id: 0,
-            entropy_coding_mode_flag: false,
+            entropy_coding_mode_flag: matches!(config.profile, Profile::Main | Profile::High),
             pic_order_present_flag: false,
             num_ref_idx_l0_default_active_minus1: 0,
             num_ref_idx_l1_default_active_minus1: 0,
@@ -289,19 +289,33 @@ fn estimate_frame_satd(src: &FrameBuf, prev: Option<&FrameBuf>) -> u64 {
     total
 }
 
-struct EncState {
-    mb_w: usize,
-    mb_h: usize,
-    nz_luma: Vec<u8>,
-    nz_cb: Vec<u8>,
-    nz_cr: Vec<u8>,
-    deblock_info: Vec<BlockDeblockInfo>,
-    mv_l0: Vec<[i16; 2]>,
-    ref_idx_l0: Vec<i8>,
+pub(crate) struct EncState {
+    pub(crate) mb_w: usize,
+    pub(crate) mb_h: usize,
+    pub(crate) nz_luma: Vec<u8>,
+    pub(crate) nz_cb: Vec<u8>,
+    pub(crate) nz_cr: Vec<u8>,
+    pub(crate) deblock_info: Vec<BlockDeblockInfo>,
+    pub(crate) mv_l0: Vec<[i16; 2]>,
+    pub(crate) ref_idx_l0: Vec<i8>,
+    pub(crate) mb_skip: Vec<bool>,
+    pub(crate) mb_is_intra: Vec<bool>,
+    pub(crate) mb_is_i_nxn: Vec<bool>,
+    pub(crate) intra_chroma_mode: Vec<u8>,
+    pub(crate) mb_cbp: Vec<u8>,
+    pub(crate) mvd_l0: Vec<[i16; 2]>,
+    pub(crate) cbf_luma_dc: Vec<bool>,
+    pub(crate) cbf_luma_ac: Vec<bool>,
+    pub(crate) cbf_cb_dc: Vec<bool>,
+    pub(crate) cbf_cr_dc: Vec<bool>,
+    pub(crate) cbf_cb_ac: Vec<bool>,
+    pub(crate) cbf_cr_ac: Vec<bool>,
+    pub(crate) prev_qp_delta_nz: bool,
 }
 
 impl EncState {
-    fn new(mb_w: usize, mb_h: usize) -> Self {
+    pub(crate) fn new(mb_w: usize, mb_h: usize) -> Self {
+        let total_mbs = mb_w * mb_h;
         let b4 = (mb_w * 4) * (mb_h * 4);
         let bc = (mb_w * 2) * (mb_h * 2);
         Self {
@@ -313,16 +327,29 @@ impl EncState {
             deblock_info: vec![BlockDeblockInfo::default(); b4],
             mv_l0: vec![[0, 0]; b4],
             ref_idx_l0: vec![-1; b4],
+            mb_skip: vec![false; total_mbs],
+            mb_is_intra: vec![false; total_mbs],
+            mb_is_i_nxn: vec![false; total_mbs],
+            intra_chroma_mode: vec![0; total_mbs],
+            mb_cbp: vec![0; total_mbs],
+            mvd_l0: vec![[0, 0]; b4],
+            cbf_luma_dc: vec![false; total_mbs],
+            cbf_luma_ac: vec![false; b4],
+            cbf_cb_dc: vec![false; total_mbs],
+            cbf_cr_dc: vec![false; total_mbs],
+            cbf_cb_ac: vec![false; bc],
+            cbf_cr_ac: vec![false; bc],
+            prev_qp_delta_nz: false,
         }
     }
 
     #[inline]
-    fn b4_idx(&self, bx: usize, by: usize) -> usize {
+    pub(crate) fn b4_idx(&self, bx: usize, by: usize) -> usize {
         by * (self.mb_w * 4) + bx
     }
 
     #[inline]
-    fn bc_idx(&self, bx: usize, by: usize) -> usize {
+    pub(crate) fn bc_idx(&self, bx: usize, by: usize) -> usize {
         by * (self.mb_w * 2) + bx
     }
 
@@ -365,7 +392,7 @@ impl EncState {
         }
     }
 
-    fn mvp_16x16(&self, mb_x: usize, mb_y: usize) -> [i16; 2] {
+    pub(crate) fn mvp_16x16(&self, mb_x: usize, mb_y: usize) -> [i16; 2] {
         let bx = mb_x * 4;
         let by = mb_y * 4;
         let a = if bx > 0 {
@@ -389,14 +416,18 @@ impl EncState {
         } else {
             None
         };
-        let mut matches = Vec::new();
+        let mut matches = [None; 3];
+        let mut match_count = 0usize;
         for n in [a, b, c].into_iter().flatten() {
             if n.1 == 0 {
-                matches.push(n.0);
+                matches[match_count] = Some(n.0);
+                match_count += 1;
             }
         }
-        if matches.len() == 1 {
-            return matches[0];
+        if match_count == 1
+            && let Some(mv) = matches[0]
+        {
+            return mv;
         }
         if b.is_none() && c.is_none() {
             return a.map_or([0, 0], |x| x.0);
@@ -411,20 +442,13 @@ impl EncState {
     }
 }
 
-fn encode_i_slice(
-    src: &FrameBuf,
-    recon: &mut FrameBuf,
+pub(crate) fn write_i_slice_header(
+    w: &mut BitWriter,
     sps: &Sps,
     pps: &Pps,
     idr_pic_id: u32,
     qp: u8,
-) -> Vec<u8> {
-    let mb_w = sps.width_in_mbs as usize;
-    let mb_h = sps.height_in_mbs as usize;
-    let mut state = EncState::new(mb_w, mb_h);
-    let mut w = BitWriter::with_capacity(mb_w * mb_h * 32);
-
-    // Slice header (IDR I-slice).
+) {
     w.write_ue(0); // first_mb_in_slice
     w.write_ue(2); // slice_type = I
     w.write_ue(u32::from(pps.id));
@@ -437,6 +461,50 @@ fn encode_i_slice(
     w.write_ue(0); // disable_deblocking_filter_idc = 0
     w.write_se(0); // slice_alpha_c0_offset_div2
     w.write_se(0); // slice_beta_offset_div2
+}
+
+pub(crate) fn write_p_slice_header(
+    w: &mut BitWriter,
+    sps: &Sps,
+    pps: &Pps,
+    frame_num: u32,
+    poc_lsb: u32,
+    qp: u8,
+) {
+    w.write_ue(0); // first_mb_in_slice
+    w.write_ue(0); // slice_type = P
+    w.write_ue(u32::from(pps.id));
+    w.write_bits(frame_num, sps.log2_max_frame_num_minus4 + 4);
+    w.write_bits(poc_lsb, sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
+    w.write_bit(false); // num_ref_idx_active_override_flag
+    w.write_bit(false); // ref_pic_list_modification_flag_l0
+    w.write_bit(false); // adaptive_ref_pic_marking_mode_flag (sliding window)
+    if pps.entropy_coding_mode_flag {
+        w.write_ue(0); // cabac_init_idc = 0
+    }
+    w.write_se(i32::from(qp) - 26 - i32::from(pps.pic_init_qp_minus26));
+    w.write_ue(0); // disable_deblocking_filter_idc = 0
+    w.write_se(0);
+    w.write_se(0);
+}
+
+fn encode_i_slice(
+    src: &FrameBuf,
+    recon: &mut FrameBuf,
+    sps: &Sps,
+    pps: &Pps,
+    idr_pic_id: u32,
+    qp: u8,
+) -> Vec<u8> {
+    if pps.entropy_coding_mode_flag {
+        return crate::cabac_mb::encode_i_slice_cabac(src, recon, sps, pps, idr_pic_id, qp);
+    }
+    let mb_w = sps.width_in_mbs as usize;
+    let mb_h = sps.height_in_mbs as usize;
+    let mut state = EncState::new(mb_w, mb_h);
+    let mut w = BitWriter::with_capacity(mb_w * mb_h * 32);
+
+    write_i_slice_header(&mut w, sps, pps, idr_pic_id, qp);
 
     for mb_y in 0..mb_h {
         for mb_x in 0..mb_w {
@@ -469,6 +537,11 @@ fn encode_p_slice(
     qp: u8,
     threads: usize,
 ) -> Vec<u8> {
+    if pps.entropy_coding_mode_flag {
+        return crate::cabac_mb::encode_p_slice_cabac(
+            src, ref_pic, recon, sps, pps, frame_num, poc_lsb, qp, threads,
+        );
+    }
     let mb_w = sps.width_in_mbs as usize;
     let mb_h = sps.height_in_mbs as usize;
     let mut state = EncState::new(mb_w, mb_h);
@@ -478,125 +551,20 @@ fn encode_p_slice(
     let pre_mvs: Vec<[i16; 2]> = compute_deterministic_mvs(src, ref_pic, mb_w, mb_h, qp, threads);
 
     let mut w = BitWriter::with_capacity(mb_w * mb_h * 24);
-    // Slice header (non-IDR P-slice).
-    w.write_ue(0); // first_mb_in_slice
-    w.write_ue(0); // slice_type = P
-    w.write_ue(u32::from(pps.id));
-    w.write_bits(frame_num, sps.log2_max_frame_num_minus4 + 4);
-    w.write_bits(poc_lsb, sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
-    w.write_bit(false); // num_ref_idx_active_override_flag
-    w.write_bit(false); // ref_pic_list_modification_flag_l0
-    w.write_bit(false); // adaptive_ref_pic_marking_mode_flag (sliding window)
-    w.write_se(i32::from(qp) - 26 - i32::from(pps.pic_init_qp_minus26));
-    w.write_ue(0); // disable_deblocking_filter_idc = 0
-    w.write_se(0);
-    w.write_se(0);
+    write_p_slice_header(&mut w, sps, pps, frame_num, poc_lsb, qp);
 
     let mut skip_run = 0u32;
-    let y_stride = recon.y_stride();
-    let c_stride = recon.c_stride();
 
     for mb_y in 0..mb_h {
         for mb_x in 0..mb_w {
             let mb_idx = mb_y * mb_w + mb_x;
-            let mv = pre_mvs[mb_idx];
-            let mvp = state.mvp_16x16(mb_x, mb_y);
-
-            // Predict 16x16 luma + 8x8 chroma from ref_pic.
-            let mut pred_y = [0u8; 256];
-            let mut pred_u = [0u8; 64];
-            let mut pred_v = [0u8; 64];
-            mc_luma(
-                &ref_pic.y,
-                ref_pic.y_stride(),
-                ref_pic.coded_width,
-                ref_pic.coded_height,
-                (mb_x * 16) as i32 * 4 + i32::from(mv[0]),
-                (mb_y * 16) as i32 * 4 + i32::from(mv[1]),
-                16,
-                16,
-                &mut pred_y,
-                16,
-            );
-            mc_chroma(
-                &ref_pic.u,
-                ref_pic.c_stride(),
-                ref_pic.coded_width / 2,
-                ref_pic.coded_height / 2,
-                (mb_x * 8) as i32 * 8 + i32::from(mv[0]),
-                (mb_y * 8) as i32 * 8 + i32::from(mv[1]),
-                8,
-                8,
-                &mut pred_u,
-                8,
-            );
-            mc_chroma(
-                &ref_pic.v,
-                ref_pic.c_stride(),
-                ref_pic.coded_width / 2,
-                ref_pic.coded_height / 2,
-                (mb_x * 8) as i32 * 8 + i32::from(mv[0]),
-                (mb_y * 8) as i32 * 8 + i32::from(mv[1]),
-                8,
-                8,
-                &mut pred_v,
-                8,
-            );
-
-            // Quantize luma 4x4 blocks and chroma blocks to check for P_Skip or P_16x16.
-            let mut luma_q = [[0i32; 16]; 16];
-            let mut cbp_luma = 0u8;
-            for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
-                let mut diff = [0i16; 16];
-                for r in 0..4 {
-                    for c in 0..4 {
-                        let s = src.y[(mb_y * 16 + usize::from(oy) + r) * y_stride
-                            + mb_x * 16
-                            + usize::from(ox)
-                            + c];
-                        let p = pred_y[(usize::from(oy) + r) * 16 + usize::from(ox) + c];
-                        diff[r * 4 + c] = i16::from(s) - i16::from(p);
-                    }
-                }
-                let fwd = forward_4x4(&diff);
-                let q = quant_4x4(&fwd, qp, false, &FLAT_SCALING_4X4);
-                if q.iter().any(|&v| v != 0) {
-                    cbp_luma |= 1 << (blk_idx / 4);
-                }
-                luma_q[blk_idx] = q;
-            }
-
             let qp_c = chroma_qp(qp, 0);
-            let (u_dc_q, u_ac_q, v_dc_q, v_ac_q, cbp_chroma) =
-                quant_chroma_mb(src, &pred_u, &pred_v, mb_x, mb_y, qp_c, false);
+            let prep = prepare_p_mb(src, ref_pic, &state, mb_x, mb_y, pre_mvs[mb_idx], qp, qp_c);
 
             // Check P_Skip eligibility: zero residual and MV equals P_Skip MV.
-            let skip_mv = p_skip_mv(&state, mb_x, mb_y, mvp);
-            if cbp_luma == 0 && cbp_chroma == 0 && mv == skip_mv {
+            if prep.cbp_luma == 0 && prep.chroma.4 == 0 && prep.mv == prep.skip_mv {
                 skip_run += 1;
-                for row in 0..16 {
-                    let off = (mb_y * 16 + row) * y_stride + mb_x * 16;
-                    recon.y[off..off + 16].copy_from_slice(&pred_y[row * 16..row * 16 + 16]);
-                }
-                for row in 0..8 {
-                    let off = (mb_y * 8 + row) * c_stride + mb_x * 8;
-                    recon.u[off..off + 8].copy_from_slice(&pred_u[row * 8..row * 8 + 8]);
-                    recon.v[off..off + 8].copy_from_slice(&pred_v[row * 8..row * 8 + 8]);
-                }
-                for dy in 0..4 {
-                    for dx in 0..4 {
-                        let idx = state.b4_idx(mb_x * 4 + dx, mb_y * 4 + dy);
-                        state.nz_luma[idx] = 0;
-                        state.mv_l0[idx] = skip_mv;
-                        state.ref_idx_l0[idx] = 0;
-                        state.deblock_info[idx] = BlockDeblockInfo {
-                            is_intra: false,
-                            has_nz_coeff: false,
-                            ref_poc: [Some(0), None],
-                            mv: [skip_mv, [0, 0]],
-                        };
-                    }
-                }
+                recon_p_skip_mb(recon, &mut state, mb_x, mb_y, &prep);
                 continue;
             }
 
@@ -604,62 +572,48 @@ fn encode_p_slice(
             w.write_ue(skip_run);
             skip_run = 0;
             w.write_ue(0); // P_L0_16x16
-            w.write_se(i32::from(mv[0].wrapping_sub(mvp[0])));
-            w.write_se(i32::from(mv[1].wrapping_sub(mvp[1])));
+            w.write_se(i32::from(prep.mv[0].wrapping_sub(prep.mvp[0])));
+            w.write_se(i32::from(prep.mv[1].wrapping_sub(prep.mvp[1])));
 
-            let cbp = (cbp_chroma << 4) | cbp_luma;
+            let cbp = (prep.chroma.4 << 4) | prep.cbp_luma;
             let cbp_code = CBP_INTER_420.iter().position(|&x| x == cbp).unwrap_or(0) as u32;
             w.write_ue(cbp_code);
             if cbp != 0 {
                 w.write_se(0); // mb_qp_delta = 0
             }
 
-            // Copy prediction into recon, then write & reconstruct residual.
-            for row in 0..16 {
-                let off = (mb_y * 16 + row) * y_stride + mb_x * 16;
-                recon.y[off..off + 16].copy_from_slice(&pred_y[row * 16..row * 16 + 16]);
-            }
-            for row in 0..8 {
-                let off = (mb_y * 8 + row) * c_stride + mb_x * 8;
-                recon.u[off..off + 8].copy_from_slice(&pred_u[row * 8..row * 8 + 8]);
-                recon.v[off..off + 8].copy_from_slice(&pred_v[row * 8..row * 8 + 8]);
-            }
-
+            let mut tc_luma = [0u8; 16];
             for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
                 let bx = mb_x * 4 + usize::from(ox / 4);
                 let by = mb_y * 4 + usize::from(oy / 4);
                 let idx = state.b4_idx(bx, by);
-                state.mv_l0[idx] = mv;
-                state.ref_idx_l0[idx] = 0;
                 let blk8 = blk_idx / 4;
                 let mut tc = 0u8;
-                if (cbp_luma & (1 << blk8)) != 0 {
+                if (prep.cbp_luma & (1 << blk8)) != 0 {
                     let nc = state.luma_nc(bx, by);
                     let mut scan = [0i32; 16];
                     for (k, slot) in scan.iter_mut().enumerate() {
-                        *slot = luma_q[blk_idx][usize::from(ZIGZAG_4X4[k])];
+                        *slot = prep.luma_q[blk_idx][usize::from(ZIGZAG_4X4[k])];
                     }
                     tc = encode_cavlc_block(&mut w, nc, 16, &scan);
-                    if tc > 0 {
-                        let dq = dequant_4x4(&luma_q[blk_idx], qp, &FLAT_SCALING_4X4);
-                        let res = inverse_4x4(&dq);
-                        let px = mb_x * 16 + usize::from(ox);
-                        let py = mb_y * 16 + usize::from(oy);
-                        add_residual_4x4(&mut recon.y[py * y_stride + px..], y_stride, &res);
-                    }
                 }
                 state.nz_luma[idx] = tc;
-                state.deblock_info[idx] = BlockDeblockInfo {
-                    is_intra: false,
-                    has_nz_coeff: tc > 0,
-                    ref_poc: [Some(0), None],
-                    mv: [mv, [0, 0]],
-                };
+                tc_luma[blk_idx] = tc;
             }
+            recon_p_16x16_luma(recon, &mut state, mb_x, mb_y, qp, &prep, &tc_luma);
 
             write_and_recon_chroma(
-                &mut w, recon, &mut state, mb_x, mb_y, qp_c, cbp_chroma, &u_dc_q, &u_ac_q, &v_dc_q,
-                &v_ac_q,
+                &mut w,
+                recon,
+                &mut state,
+                mb_x,
+                mb_y,
+                qp_c,
+                prep.chroma.4,
+                &prep.chroma.0,
+                &prep.chroma.1,
+                &prep.chroma.2,
+                &prep.chroma.3,
             );
         }
     }
@@ -680,7 +634,7 @@ fn encode_p_slice(
     .to_raw_bytes()
 }
 
-fn compute_deterministic_mvs(
+pub(crate) fn compute_deterministic_mvs(
     src: &FrameBuf,
     ref_pic: &FrameBuf,
     mb_w: usize,
@@ -725,17 +679,226 @@ fn p_skip_mv(state: &EncState, mb_x: usize, mb_y: usize, mvp: [i16; 2]) -> [i16;
     if zero_a || zero_b { [0, 0] } else { mvp }
 }
 
+pub(crate) struct Intra16x16Prep {
+    pub(crate) pred_mode: Intra16x16Mode,
+    pub(crate) chroma_mode: IntraChromaMode,
+    pub(crate) pred_y: [u8; 256],
+    pub(crate) pred_u: [u8; 64],
+    pub(crate) pred_v: [u8; 64],
+    pub(crate) dc_q: [i32; 16],
+    pub(crate) ac_q: [[i32; 16]; 16],
+    pub(crate) has_luma_ac: bool,
+    pub(crate) chroma: ChromaQuant,
+}
+
+pub(crate) struct InterPPrep {
+    pub(crate) mv: [i16; 2],
+    pub(crate) mvp: [i16; 2],
+    pub(crate) skip_mv: [i16; 2],
+    pub(crate) pred_y: [u8; 256],
+    pub(crate) pred_u: [u8; 64],
+    pub(crate) pred_v: [u8; 64],
+    pub(crate) luma_q: [[i32; 16]; 16],
+    pub(crate) cbp_luma: u8,
+    pub(crate) chroma: ChromaQuant,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn encode_intra_16x16_mb(
-    w: &mut BitWriter,
+pub(crate) fn prepare_p_mb(
     src: &FrameBuf,
+    ref_pic: &FrameBuf,
+    state: &EncState,
+    mb_x: usize,
+    mb_y: usize,
+    mv: [i16; 2],
+    qp: u8,
+    qp_c: u8,
+) -> InterPPrep {
+    let mvp = state.mvp_16x16(mb_x, mb_y);
+    let y_stride = src.y_stride();
+    let mut pred_y = [0u8; 256];
+    let mut pred_u = [0u8; 64];
+    let mut pred_v = [0u8; 64];
+    mc_luma(
+        &ref_pic.y,
+        ref_pic.y_stride(),
+        ref_pic.coded_width,
+        ref_pic.coded_height,
+        (mb_x * 16) as i32 * 4 + i32::from(mv[0]),
+        (mb_y * 16) as i32 * 4 + i32::from(mv[1]),
+        16,
+        16,
+        &mut pred_y,
+        16,
+    );
+    mc_chroma(
+        &ref_pic.u,
+        ref_pic.c_stride(),
+        ref_pic.coded_width / 2,
+        ref_pic.coded_height / 2,
+        (mb_x * 8) as i32 * 8 + i32::from(mv[0]),
+        (mb_y * 8) as i32 * 8 + i32::from(mv[1]),
+        8,
+        8,
+        &mut pred_u,
+        8,
+    );
+    mc_chroma(
+        &ref_pic.v,
+        ref_pic.c_stride(),
+        ref_pic.coded_width / 2,
+        ref_pic.coded_height / 2,
+        (mb_x * 8) as i32 * 8 + i32::from(mv[0]),
+        (mb_y * 8) as i32 * 8 + i32::from(mv[1]),
+        8,
+        8,
+        &mut pred_v,
+        8,
+    );
+
+    let mut luma_q = [[0i32; 16]; 16];
+    let mut cbp_luma = 0u8;
+    for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
+        let mut diff = [0i16; 16];
+        for r in 0..4 {
+            for c in 0..4 {
+                let s = src.y[(mb_y * 16 + usize::from(oy) + r) * y_stride
+                    + mb_x * 16
+                    + usize::from(ox)
+                    + c];
+                let p = pred_y[(usize::from(oy) + r) * 16 + usize::from(ox) + c];
+                diff[r * 4 + c] = i16::from(s) - i16::from(p);
+            }
+        }
+        let fwd = forward_4x4(&diff);
+        let q = quant_4x4(&fwd, qp, false, &FLAT_SCALING_4X4);
+        if q.iter().any(|&v| v != 0) {
+            cbp_luma |= 1 << (blk_idx / 4);
+        }
+        luma_q[blk_idx] = q;
+    }
+    let chroma = quant_chroma_mb(src, &pred_u, &pred_v, mb_x, mb_y, qp_c, false);
+    let skip_mv = p_skip_mv(state, mb_x, mb_y, mvp);
+    InterPPrep {
+        mv,
+        mvp,
+        skip_mv,
+        pred_y,
+        pred_u,
+        pred_v,
+        luma_q,
+        cbp_luma,
+        chroma,
+    }
+}
+
+pub(crate) fn recon_p_skip_mb(
+    recon: &mut FrameBuf,
+    state: &mut EncState,
+    mb_x: usize,
+    mb_y: usize,
+    prep: &InterPPrep,
+) {
+    let y_stride = recon.y_stride();
+    let c_stride = recon.c_stride();
+    let mb_addr = mb_y * state.mb_w + mb_x;
+    for row in 0..16 {
+        let off = (mb_y * 16 + row) * y_stride + mb_x * 16;
+        recon.y[off..off + 16].copy_from_slice(&prep.pred_y[row * 16..row * 16 + 16]);
+    }
+    for row in 0..8 {
+        let off = (mb_y * 8 + row) * c_stride + mb_x * 8;
+        recon.u[off..off + 8].copy_from_slice(&prep.pred_u[row * 8..row * 8 + 8]);
+        recon.v[off..off + 8].copy_from_slice(&prep.pred_v[row * 8..row * 8 + 8]);
+    }
+    state.mb_skip[mb_addr] = true;
+    state.mb_is_intra[mb_addr] = false;
+    state.mb_is_i_nxn[mb_addr] = false;
+    state.mb_cbp[mb_addr] = 0;
+    state.cbf_luma_dc[mb_addr] = false;
+    state.cbf_cb_dc[mb_addr] = false;
+    state.cbf_cr_dc[mb_addr] = false;
+    state.prev_qp_delta_nz = false;
+    for dy in 0..4 {
+        for dx in 0..4 {
+            let idx = state.b4_idx(mb_x * 4 + dx, mb_y * 4 + dy);
+            state.nz_luma[idx] = 0;
+            state.cbf_luma_ac[idx] = false;
+            state.mv_l0[idx] = prep.skip_mv;
+            state.mvd_l0[idx] = [0, 0];
+            state.ref_idx_l0[idx] = 0;
+            state.deblock_info[idx] = BlockDeblockInfo {
+                is_intra: false,
+                has_nz_coeff: false,
+                ref_poc: [Some(0), None],
+                mv: [prep.skip_mv, [0, 0]],
+            };
+        }
+    }
+    for dy in 0..2 {
+        for dx in 0..2 {
+            let bc = state.bc_idx(mb_x * 2 + dx, mb_y * 2 + dy);
+            state.nz_cb[bc] = 0;
+            state.nz_cr[bc] = 0;
+            state.cbf_cb_ac[bc] = false;
+            state.cbf_cr_ac[bc] = false;
+        }
+    }
+}
+
+pub(crate) fn recon_p_16x16_luma(
     recon: &mut FrameBuf,
     state: &mut EncState,
     mb_x: usize,
     mb_y: usize,
     qp: u8,
-    mb_type_offset: u32,
+    prep: &InterPPrep,
+    tc_luma: &[u8; 16],
 ) {
+    let y_stride = recon.y_stride();
+    let c_stride = recon.c_stride();
+    for row in 0..16 {
+        let off = (mb_y * 16 + row) * y_stride + mb_x * 16;
+        recon.y[off..off + 16].copy_from_slice(&prep.pred_y[row * 16..row * 16 + 16]);
+    }
+    for row in 0..8 {
+        let off = (mb_y * 8 + row) * c_stride + mb_x * 8;
+        recon.u[off..off + 8].copy_from_slice(&prep.pred_u[row * 8..row * 8 + 8]);
+        recon.v[off..off + 8].copy_from_slice(&prep.pred_v[row * 8..row * 8 + 8]);
+    }
+    for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
+        let bx = mb_x * 4 + usize::from(ox / 4);
+        let by = mb_y * 4 + usize::from(oy / 4);
+        let idx = state.b4_idx(bx, by);
+        let tc = tc_luma[blk_idx];
+        let blk8 = blk_idx / 4;
+        if (prep.cbp_luma & (1 << blk8)) != 0 && tc > 0 {
+            let dq = dequant_4x4(&prep.luma_q[blk_idx], qp, &FLAT_SCALING_4X4);
+            let res = inverse_4x4(&dq);
+            let px = mb_x * 16 + usize::from(ox);
+            let py = mb_y * 16 + usize::from(oy);
+            add_residual_4x4(&mut recon.y[py * y_stride + px..], y_stride, &res);
+        }
+        state.nz_luma[idx] = tc;
+        state.mv_l0[idx] = prep.mv;
+        state.ref_idx_l0[idx] = 0;
+        state.deblock_info[idx] = BlockDeblockInfo {
+            is_intra: false,
+            has_nz_coeff: tc > 0,
+            ref_poc: [Some(0), None],
+            mv: [prep.mv, [0, 0]],
+        };
+    }
+}
+
+pub(crate) fn prepare_intra_16x16_mb(
+    src: &FrameBuf,
+    recon: &FrameBuf,
+    mb_x: usize,
+    mb_y: usize,
+    qp: u8,
+    qp_c: u8,
+) -> Intra16x16Prep {
     let y_stride = recon.y_stride();
     let c_stride = recon.c_stride();
     let px = mb_x * 16;
@@ -829,57 +992,53 @@ fn encode_intra_16x16_mb(
 
     let dc_had = forward_hadamard_4x4(&dc_in);
     let dc_q = quant_luma_dc_4x4(&dc_had, qp, 16);
-
-    let qp_c = chroma_qp(qp, 0);
-    let (u_dc_q, u_ac_q, v_dc_q, v_ac_q, cbp_chroma) =
-        quant_chroma_mb(src, &best_pu, &best_pv, mb_x, mb_y, qp_c, true);
-
-    // Emit Intra_16x16 mb_type, chroma mode, and qp_delta = 0.
-    let mb_type = 1
-        + u32::from(best_mode as u8)
-        + 4 * u32::from(cbp_chroma)
-        + if has_luma_ac { 12 } else { 0 };
-    w.write_ue(mb_type_offset + mb_type);
-    w.write_ue(u32::from(best_cmode as u8));
-    w.write_se(0); // mb_qp_delta = 0
-
-    // Write 4x4 Luma DC CAVLC.
-    let nc_dc = state.luma_nc(mb_x * 4, mb_y * 4);
-    let mut dc_scan = [0i32; 16];
-    for (k, slot) in dc_scan.iter_mut().enumerate() {
-        *slot = dc_q[usize::from(ZIGZAG_4X4[k])];
+    let chroma = quant_chroma_mb(src, &best_pu, &best_pv, mb_x, mb_y, qp_c, true);
+    Intra16x16Prep {
+        pred_mode: best_mode,
+        chroma_mode: best_cmode,
+        pred_y: best_pred,
+        pred_u: best_pu,
+        pred_v: best_pv,
+        dc_q,
+        ac_q,
+        has_luma_ac,
+        chroma,
     }
-    let _ = encode_cavlc_block(w, nc_dc, 16, &dc_scan);
+}
 
-    // Reconstruct Luma DC identically to decoder.
-    let dc_inv_had = inverse_hadamard_4x4(&dc_q);
+pub(crate) fn recon_intra_16x16_luma(
+    recon: &mut FrameBuf,
+    state: &mut EncState,
+    mb_x: usize,
+    mb_y: usize,
+    qp: u8,
+    prep: &Intra16x16Prep,
+    tc_ac: &[u8; 16],
+) {
+    let y_stride = recon.y_stride();
+    let c_stride = recon.c_stride();
+    let px = mb_x * 16;
+    let py = mb_y * 16;
+    let cx = mb_x * 8;
+    let cy = mb_y * 8;
+    let dc_inv_had = inverse_hadamard_4x4(&prep.dc_q);
     let dc_dq = dequant_luma_dc_4x4(&dc_inv_had, qp, 16);
 
-    // Copy prediction into recon.
     for row in 0..16 {
         let off = (py + row) * y_stride + px;
-        recon.y[off..off + 16].copy_from_slice(&best_pred[row * 16..row * 16 + 16]);
+        recon.y[off..off + 16].copy_from_slice(&prep.pred_y[row * 16..row * 16 + 16]);
     }
     for row in 0..8 {
         let off = (cy + row) * c_stride + cx;
-        recon.u[off..off + 8].copy_from_slice(&best_pu[row * 8..row * 8 + 8]);
-        recon.v[off..off + 8].copy_from_slice(&best_pv[row * 8..row * 8 + 8]);
+        recon.u[off..off + 8].copy_from_slice(&prep.pred_u[row * 8..row * 8 + 8]);
+        recon.v[off..off + 8].copy_from_slice(&prep.pred_v[row * 8..row * 8 + 8]);
     }
 
-    // Write Luma AC CAVLC & reconstruct each 4x4 block.
     for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
         let bx = mb_x * 4 + usize::from(ox / 4);
         let by = mb_y * 4 + usize::from(oy / 4);
         let dc_pos = usize::from(oy / 4) * 4 + usize::from(ox / 4);
-        let mut tc = 0u8;
-        if has_luma_ac {
-            let nc = state.luma_nc(bx, by);
-            let mut ac_scan = [0i32; 15];
-            for (k, slot) in ac_scan.iter_mut().enumerate() {
-                *slot = ac_q[blk_idx][usize::from(ZIGZAG_4X4[k + 1])];
-            }
-            tc = encode_cavlc_block(w, nc, 15, &ac_scan);
-        }
+        let tc = tc_ac[blk_idx];
         let idx = state.b4_idx(bx, by);
         state.nz_luma[idx] = tc;
         state.deblock_info[idx] = BlockDeblockInfo {
@@ -891,7 +1050,7 @@ fn encode_intra_16x16_mb(
         state.ref_idx_l0[idx] = -1;
         state.mv_l0[idx] = [0, 0];
 
-        let mut dq = dequant_4x4(&ac_q[blk_idx], qp, &FLAT_SCALING_4X4);
+        let mut dq = dequant_4x4(&prep.ac_q[blk_idx], qp, &FLAT_SCALING_4X4);
         dq[0] = dc_dq[dc_pos];
         let res = inverse_4x4(&dq);
         add_residual_4x4(
@@ -900,13 +1059,75 @@ fn encode_intra_16x16_mb(
             &res,
         );
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn encode_intra_16x16_mb(
+    w: &mut BitWriter,
+    src: &FrameBuf,
+    recon: &mut FrameBuf,
+    state: &mut EncState,
+    mb_x: usize,
+    mb_y: usize,
+    qp: u8,
+    mb_type_offset: u32,
+) {
+    let qp_c = chroma_qp(qp, 0);
+    let prep = prepare_intra_16x16_mb(src, recon, mb_x, mb_y, qp, qp_c);
+    let cbp_chroma = prep.chroma.4;
+
+    // Emit Intra_16x16 mb_type, chroma mode, and qp_delta = 0.
+    let mb_type = 1
+        + u32::from(prep.pred_mode as u8)
+        + 4 * u32::from(cbp_chroma)
+        + if prep.has_luma_ac { 12 } else { 0 };
+    w.write_ue(mb_type_offset + mb_type);
+    w.write_ue(u32::from(prep.chroma_mode as u8));
+    w.write_se(0); // mb_qp_delta = 0
+
+    // Write 4x4 Luma DC CAVLC.
+    let nc_dc = state.luma_nc(mb_x * 4, mb_y * 4);
+    let mut dc_scan = [0i32; 16];
+    for (k, slot) in dc_scan.iter_mut().enumerate() {
+        *slot = prep.dc_q[usize::from(ZIGZAG_4X4[k])];
+    }
+    let _ = encode_cavlc_block(w, nc_dc, 16, &dc_scan);
+
+    let mut tc_ac = [0u8; 16];
+    for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
+        let bx = mb_x * 4 + usize::from(ox / 4);
+        let by = mb_y * 4 + usize::from(oy / 4);
+        let mut tc = 0u8;
+        if prep.has_luma_ac {
+            let nc = state.luma_nc(bx, by);
+            let mut ac_scan = [0i32; 15];
+            for (k, slot) in ac_scan.iter_mut().enumerate() {
+                *slot = prep.ac_q[blk_idx][usize::from(ZIGZAG_4X4[k + 1])];
+            }
+            tc = encode_cavlc_block(w, nc, 15, &ac_scan);
+        }
+        let idx = state.b4_idx(bx, by);
+        state.nz_luma[idx] = tc;
+        tc_ac[blk_idx] = tc;
+    }
+
+    recon_intra_16x16_luma(recon, state, mb_x, mb_y, qp, &prep, &tc_ac);
     write_and_recon_chroma(
-        w, recon, state, mb_x, mb_y, qp_c, cbp_chroma, &u_dc_q, &u_ac_q, &v_dc_q, &v_ac_q,
+        w,
+        recon,
+        state,
+        mb_x,
+        mb_y,
+        qp_c,
+        cbp_chroma,
+        &prep.chroma.0,
+        &prep.chroma.1,
+        &prep.chroma.2,
+        &prep.chroma.3,
     );
 }
 
-type ChromaQuant = ([i32; 4], [[i32; 16]; 4], [i32; 4], [[i32; 16]; 4], u8);
+pub(crate) type ChromaQuant = ([i32; 4], [[i32; 16]; 4], [i32; 4], [[i32; 16]; 4], u8);
 
 fn quant_chroma_mb(
     src: &FrameBuf,
@@ -968,8 +1189,7 @@ fn quant_chroma_mb(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_and_recon_chroma(
-    w: &mut BitWriter,
+pub(crate) fn recon_chroma_blocks(
     recon: &mut FrameBuf,
     state: &mut EncState,
     mb_x: usize,
@@ -980,6 +1200,8 @@ fn write_and_recon_chroma(
     u_ac_q: &[[i32; 16]; 4],
     v_dc_q: &[i32; 4],
     v_ac_q: &[[i32; 16]; 4],
+    tc_u: &[u8; 4],
+    tc_v: &[u8; 4],
 ) {
     if cbp_chroma == 0 {
         for blk in 0..4usize {
@@ -991,26 +1213,17 @@ fn write_and_recon_chroma(
     }
 
     let c_stride = recon.c_stride();
-    let _ = encode_cavlc_block(w, -1, 4, u_dc_q);
-    let _ = encode_cavlc_block(w, -1, 4, v_dc_q);
     let u_dc_dq = dequant_chroma_dc_2x2(&hadamard_2x2(u_dc_q), qp_c, 16);
     let v_dc_dq = dequant_chroma_dc_2x2(&hadamard_2x2(v_dc_q), qp_c, 16);
 
     for is_cr in [false, true] {
         let dc_dq = if is_cr { &v_dc_dq } else { &u_dc_dq };
         let ac_q = if is_cr { v_ac_q } else { u_ac_q };
+        let tc_arr = if is_cr { tc_v } else { tc_u };
         for (blk, &dc_val) in dc_dq.iter().enumerate() {
             let bx = mb_x * 2 + (blk & 1);
             let by = mb_y * 2 + (blk >> 1);
-            let mut tc = 0u8;
-            if cbp_chroma == 2 {
-                let nc = state.chroma_nc(is_cr, bx, by);
-                let mut ac_scan = [0i32; 15];
-                for (k, slot) in ac_scan.iter_mut().enumerate() {
-                    *slot = ac_q[blk][usize::from(ZIGZAG_4X4[k + 1])];
-                }
-                tc = encode_cavlc_block(w, nc, 15, &ac_scan);
-            }
+            let tc = tc_arr[blk];
             let bc = state.bc_idx(bx, by);
             if is_cr {
                 state.nz_cr[bc] = tc;
@@ -1030,7 +1243,55 @@ fn write_and_recon_chroma(
     }
 }
 
-fn deblock_recon(frame: &mut FrameBuf, state: &EncState, pps: &Pps, qp: u8) {
+#[allow(clippy::too_many_arguments)]
+fn write_and_recon_chroma(
+    w: &mut BitWriter,
+    recon: &mut FrameBuf,
+    state: &mut EncState,
+    mb_x: usize,
+    mb_y: usize,
+    qp_c: u8,
+    cbp_chroma: u8,
+    u_dc_q: &[i32; 4],
+    u_ac_q: &[[i32; 16]; 4],
+    v_dc_q: &[i32; 4],
+    v_ac_q: &[[i32; 16]; 4],
+) {
+    let mut tc_u = [0u8; 4];
+    let mut tc_v = [0u8; 4];
+    if cbp_chroma != 0 {
+        let _ = encode_cavlc_block(w, -1, 4, u_dc_q);
+        let _ = encode_cavlc_block(w, -1, 4, v_dc_q);
+        if cbp_chroma == 2 {
+            for is_cr in [false, true] {
+                let ac_q = if is_cr { v_ac_q } else { u_ac_q };
+                let tc_arr = if is_cr { &mut tc_v } else { &mut tc_u };
+                for (blk, ac_block) in ac_q.iter().enumerate() {
+                    let bx = mb_x * 2 + (blk & 1);
+                    let by = mb_y * 2 + (blk >> 1);
+                    let nc = state.chroma_nc(is_cr, bx, by);
+                    let mut ac_scan = [0i32; 15];
+                    for (k, slot) in ac_scan.iter_mut().enumerate() {
+                        *slot = ac_block[usize::from(ZIGZAG_4X4[k + 1])];
+                    }
+                    let tc = encode_cavlc_block(w, nc, 15, &ac_scan);
+                    tc_arr[blk] = tc;
+                    let bc = state.bc_idx(bx, by);
+                    if is_cr {
+                        state.nz_cr[bc] = tc;
+                    } else {
+                        state.nz_cb[bc] = tc;
+                    }
+                }
+            }
+        }
+    }
+    recon_chroma_blocks(
+        recon, state, mb_x, mb_y, qp_c, cbp_chroma, u_dc_q, u_ac_q, v_dc_q, v_ac_q, &tc_u, &tc_v,
+    );
+}
+
+pub(crate) fn deblock_recon(frame: &mut FrameBuf, state: &EncState, pps: &Pps, qp: u8) {
     let y_stride = frame.y_stride();
     let c_stride = frame.c_stride();
     let qp_cb = chroma_qp(qp, pps.chroma_qp_index_offset);

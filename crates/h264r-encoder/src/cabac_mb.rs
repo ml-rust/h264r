@@ -1,0 +1,672 @@
+//! CABAC macroblock syntax encoding for I and P slices (ITU-T H.264 Clause 7.3.5 / 9.3).
+
+use h264r_common::bits::BitWriter;
+use h264r_common::frame::FrameBuf;
+use h264r_common::nal::{NalHeader, NalUnit, NalUnitType};
+use h264r_common::params::{Pps, Sps};
+use h264r_common::tables::scan::{BLOCK_4X4_XY, ZIGZAG_4X4, chroma_qp};
+
+use crate::cabac_write::CabacEncoder;
+use crate::encoder::{
+    EncState, InterPPrep, compute_deterministic_mvs, deblock_recon, prepare_intra_16x16_mb,
+    prepare_p_mb, recon_chroma_blocks, recon_intra_16x16_luma, recon_p_16x16_luma, recon_p_skip_mb,
+    write_i_slice_header, write_p_slice_header,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockCat {
+    LumaDc16x16 = 0,
+    LumaAc16x16 = 1,
+    Luma4x4 = 2,
+    ChromaDc = 3,
+    ChromaAc = 4,
+}
+
+/// Encode an IDR I-slice using CABAC (`Intra_16x16` SATD mode selection).
+pub(crate) fn encode_i_slice_cabac(
+    src: &FrameBuf,
+    recon: &mut FrameBuf,
+    sps: &Sps,
+    pps: &Pps,
+    idr_pic_id: u32,
+    qp: u8,
+) -> Vec<u8> {
+    let mb_w = sps.width_in_mbs as usize;
+    let mb_h = sps.height_in_mbs as usize;
+    let total_mbs = mb_w * mb_h;
+    let mut state = EncState::new(mb_w, mb_h);
+    let mut w = BitWriter::with_capacity(total_mbs * 32);
+
+    write_i_slice_header(&mut w, sps, pps, idr_pic_id, qp);
+    w.align_to_byte_ones();
+
+    let mut cabac = CabacEncoder::new(2, 0, qp);
+    for mb_y in 0..mb_h {
+        for mb_x in 0..mb_w {
+            let mb_idx = mb_y * mb_w + mb_x;
+            encode_i16x16_mb_cabac(&mut cabac, src, recon, &mut state, mb_x, mb_y, qp);
+            cabac.encode_terminate(u8::from(mb_idx + 1 == total_mbs));
+        }
+    }
+
+    w.write_bytes(&cabac.into_bytes());
+    deblock_recon(recon, &state, pps, qp);
+
+    NalUnit {
+        header: NalHeader {
+            nal_ref_idc: 3,
+            nal_unit_type: NalUnitType::SliceIdr,
+        },
+        rbsp: w.into_bytes(),
+    }
+    .to_raw_bytes()
+}
+
+/// Encode a non-IDR P-slice using CABAC (`P_Skip` and `P_L0_16x16`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_p_slice_cabac(
+    src: &FrameBuf,
+    ref_pic: &FrameBuf,
+    recon: &mut FrameBuf,
+    sps: &Sps,
+    pps: &Pps,
+    frame_num: u32,
+    poc_lsb: u32,
+    qp: u8,
+    threads: usize,
+) -> Vec<u8> {
+    let mb_w = sps.width_in_mbs as usize;
+    let mb_h = sps.height_in_mbs as usize;
+    let total_mbs = mb_w * mb_h;
+    let mut state = EncState::new(mb_w, mb_h);
+    let pre_mvs = compute_deterministic_mvs(src, ref_pic, mb_w, mb_h, qp, threads);
+
+    let mut w = BitWriter::with_capacity(total_mbs * 24);
+    write_p_slice_header(&mut w, sps, pps, frame_num, poc_lsb, qp);
+    w.align_to_byte_ones();
+
+    let mut cabac = CabacEncoder::new(0, 0, qp);
+    let qp_c = chroma_qp(qp, 0);
+
+    for mb_y in 0..mb_h {
+        for mb_x in 0..mb_w {
+            let mb_idx = mb_y * mb_w + mb_x;
+            let prep = prepare_p_mb(src, ref_pic, &state, mb_x, mb_y, pre_mvs[mb_idx], qp, qp_c);
+            if prep.cbp_luma == 0 && prep.chroma.4 == 0 && prep.mv == prep.skip_mv {
+                encode_mb_skip_flag_p(&mut cabac, &state, mb_x, mb_y, true);
+                recon_p_skip_mb(recon, &mut state, mb_x, mb_y, &prep);
+            } else {
+                encode_mb_skip_flag_p(&mut cabac, &state, mb_x, mb_y, false);
+                encode_p16x16_mb_cabac(&mut cabac, recon, &mut state, mb_x, mb_y, qp, qp_c, &prep);
+            }
+            cabac.encode_terminate(u8::from(mb_idx + 1 == total_mbs));
+        }
+    }
+
+    w.write_bytes(&cabac.into_bytes());
+    deblock_recon(recon, &state, pps, qp);
+
+    NalUnit {
+        header: NalHeader {
+            nal_ref_idc: 2,
+            nal_unit_type: NalUnitType::SliceNonIdr,
+        },
+        rbsp: w.into_bytes(),
+    }
+    .to_raw_bytes()
+}
+
+fn encode_i16x16_mb_cabac(
+    cabac: &mut CabacEncoder,
+    src: &FrameBuf,
+    recon: &mut FrameBuf,
+    state: &mut EncState,
+    mb_x: usize,
+    mb_y: usize,
+    qp: u8,
+) {
+    let mb_addr = mb_y * state.mb_w + mb_x;
+    let qp_c = chroma_qp(qp, 0);
+    let prep = prepare_intra_16x16_mb(src, recon, mb_x, mb_y, qp, qp_c);
+    let cbp_chroma = prep.chroma.4;
+    let cbp_luma = if prep.has_luma_ac { 15u8 } else { 0u8 };
+
+    state.mb_is_intra[mb_addr] = true;
+    state.mb_is_i_nxn[mb_addr] = false;
+    state.mb_skip[mb_addr] = false;
+    state.mb_cbp[mb_addr] = (cbp_chroma << 4) | cbp_luma;
+
+    // `mb_type` for `Intra_16x16` in I slice (ctxIdxOffset = 3).
+    let ctx_a = usize::from(mb_x > 0 && !state.mb_is_i_nxn[mb_addr - 1]);
+    let ctx_b = usize::from(mb_y > 0 && !state.mb_is_i_nxn[mb_addr - state.mb_w]);
+    cabac.encode_decision(3 + ctx_a + ctx_b, 1);
+    cabac.encode_terminate(0);
+    cabac.encode_decision(6, u8::from(prep.has_luma_ac));
+    cabac.encode_decision(7, u8::from(cbp_chroma > 0));
+    if cbp_chroma > 0 {
+        cabac.encode_decision(8, u8::from(cbp_chroma == 2));
+    }
+    let pm = prep.pred_mode as u8;
+    cabac.encode_decision(9, (pm >> 1) & 1);
+    cabac.encode_decision(10, pm & 1);
+
+    // `intra_chroma_pred_mode`.
+    let cm = prep.chroma_mode as u8;
+    let ca = usize::from(
+        mb_x > 0 && state.mb_is_intra[mb_addr - 1] && state.intra_chroma_mode[mb_addr - 1] != 0,
+    );
+    let cb = usize::from(
+        mb_y > 0
+            && state.mb_is_intra[mb_addr - state.mb_w]
+            && state.intra_chroma_mode[mb_addr - state.mb_w] != 0,
+    );
+    cabac.encode_tu(
+        u32::from(cm),
+        3,
+        |bin| {
+            if bin == 0 { 64 + ca + cb } else { 67 }
+        },
+    );
+    state.intra_chroma_mode[mb_addr] = cm;
+
+    // `mb_qp_delta = 0`.
+    cabac.encode_decision(60 + usize::from(state.prev_qp_delta_nz), 0);
+    state.prev_qp_delta_nz = false;
+
+    // Luma DC Hadamard block (cat 0).
+    let mut dc_scan = [0i32; 16];
+    for (k, slot) in dc_scan.iter_mut().enumerate() {
+        *slot = prep.dc_q[usize::from(ZIGZAG_4X4[k])];
+    }
+    state.cbf_luma_dc[mb_addr] = encode_cabac_block(
+        cabac,
+        state,
+        BlockCat::LumaDc16x16,
+        mb_x * 4,
+        mb_y * 4,
+        false,
+        true,
+        &dc_scan,
+    );
+
+    // Luma AC blocks (cat 1).
+    let mut tc_ac = [0u8; 16];
+    for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
+        let bx = mb_x * 4 + usize::from(ox / 4);
+        let by = mb_y * 4 + usize::from(oy / 4);
+        let idx = state.b4_idx(bx, by);
+        if prep.has_luma_ac {
+            let (ac_scan, tc) = zigzag_scan_nz::<15>(&prep.ac_q[blk_idx], 1);
+            state.cbf_luma_ac[idx] = encode_cabac_block(
+                cabac,
+                state,
+                BlockCat::LumaAc16x16,
+                bx,
+                by,
+                false,
+                true,
+                &ac_scan,
+            );
+            tc_ac[blk_idx] = tc;
+        } else {
+            state.cbf_luma_ac[idx] = false;
+        }
+    }
+
+    recon_intra_16x16_luma(recon, state, mb_x, mb_y, qp, &prep, &tc_ac);
+    encode_and_recon_chroma_cabac(
+        cabac,
+        recon,
+        state,
+        mb_x,
+        mb_y,
+        qp_c,
+        true,
+        cbp_chroma,
+        &prep.chroma.0,
+        &prep.chroma.1,
+        &prep.chroma.2,
+        &prep.chroma.3,
+    );
+}
+
+fn encode_mb_skip_flag_p(
+    cabac: &mut CabacEncoder,
+    state: &EncState,
+    mb_x: usize,
+    mb_y: usize,
+    skip: bool,
+) {
+    let mb_addr = mb_y * state.mb_w + mb_x;
+    let ca = usize::from(mb_x > 0 && !state.mb_skip[mb_addr - 1]);
+    let cb = usize::from(mb_y > 0 && !state.mb_skip[mb_addr - state.mb_w]);
+    cabac.encode_decision(11 + ca + cb, u8::from(skip));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_p16x16_mb_cabac(
+    cabac: &mut CabacEncoder,
+    recon: &mut FrameBuf,
+    state: &mut EncState,
+    mb_x: usize,
+    mb_y: usize,
+    qp: u8,
+    qp_c: u8,
+    prep: &InterPPrep,
+) {
+    let mb_addr = mb_y * state.mb_w + mb_x;
+    let cbp_luma = prep.cbp_luma;
+    let cbp_chroma = prep.chroma.4;
+
+    state.mb_is_intra[mb_addr] = false;
+    state.mb_is_i_nxn[mb_addr] = false;
+    state.mb_skip[mb_addr] = false;
+    state.cbf_luma_dc[mb_addr] = false;
+
+    // `mb_type = 0` (`P_L0_16x16`, binarized as `0 0 0`).
+    cabac.encode_decision(14, 0);
+    cabac.encode_decision(15, 0);
+    cabac.encode_decision(16, 0);
+
+    // `mvd_l0`.
+    let mvd = [
+        prep.mv[0].wrapping_sub(prep.mvp[0]),
+        prep.mv[1].wrapping_sub(prep.mvp[1]),
+    ];
+    let bx0 = mb_x * 4;
+    let by0 = mb_y * 4;
+    let mvd_a = if bx0 > 0 {
+        state.mvd_l0[state.b4_idx(bx0 - 1, by0)]
+    } else {
+        [0, 0]
+    };
+    let mvd_b = if by0 > 0 {
+        state.mvd_l0[state.b4_idx(bx0, by0 - 1)]
+    } else {
+        [0, 0]
+    };
+    for (comp, base) in [(0usize, 40usize), (1usize, 47usize)] {
+        let abs_sum = u32::from(mvd_a[comp].unsigned_abs()) + u32::from(mvd_b[comp].unsigned_abs());
+        let inc0 = if abs_sum < 3 {
+            0
+        } else if abs_sum <= 32 {
+            1
+        } else {
+            2
+        };
+        cabac.encode_ueg0(i32::from(mvd[comp]), base, inc0);
+    }
+    for dy in 0..4 {
+        for dx in 0..4 {
+            let idx = state.b4_idx(bx0 + dx, by0 + dy);
+            state.mvd_l0[idx] = mvd;
+        }
+    }
+
+    encode_cbp_cabac(cabac, state, mb_x, mb_y, cbp_luma, cbp_chroma);
+    if cbp_luma != 0 || cbp_chroma != 0 {
+        cabac.encode_decision(60 + usize::from(state.prev_qp_delta_nz), 0);
+    }
+    state.prev_qp_delta_nz = false;
+
+    let mut tc_luma = [0u8; 16];
+    for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
+        let bx = mb_x * 4 + usize::from(ox / 4);
+        let by = mb_y * 4 + usize::from(oy / 4);
+        let idx = state.b4_idx(bx, by);
+        let blk8 = blk_idx / 4;
+        if (cbp_luma & (1 << blk8)) != 0 {
+            let (scan, tc) = zigzag_scan_nz::<16>(&prep.luma_q[blk_idx], 0);
+            state.cbf_luma_ac[idx] =
+                encode_cabac_block(cabac, state, BlockCat::Luma4x4, bx, by, false, false, &scan);
+            tc_luma[blk_idx] = tc;
+        } else {
+            state.cbf_luma_ac[idx] = false;
+        }
+    }
+
+    recon_p_16x16_luma(recon, state, mb_x, mb_y, qp, prep, &tc_luma);
+    encode_and_recon_chroma_cabac(
+        cabac,
+        recon,
+        state,
+        mb_x,
+        mb_y,
+        qp_c,
+        false,
+        cbp_chroma,
+        &prep.chroma.0,
+        &prep.chroma.1,
+        &prep.chroma.2,
+        &prep.chroma.3,
+    );
+}
+
+fn encode_cbp_cabac(
+    cabac: &mut CabacEncoder,
+    state: &mut EncState,
+    mb_x: usize,
+    mb_y: usize,
+    cbp_luma: u8,
+    cbp_chroma: u8,
+) {
+    let mb_addr = mb_y * state.mb_w + mb_x;
+    for blk8 in 0..4usize {
+        let cond_a = if (blk8 & 1) != 0 {
+            usize::from((cbp_luma & (1 << (blk8 - 1))) == 0)
+        } else if mb_x > 0 && !state.mb_skip[mb_addr - 1] {
+            usize::from((state.mb_cbp[mb_addr - 1] & (1 << (blk8 + 1))) == 0)
+        } else {
+            1
+        };
+        let cond_b = if blk8 >= 2 {
+            usize::from((cbp_luma & (1 << (blk8 - 2))) == 0)
+        } else if mb_y > 0 && !state.mb_skip[mb_addr - state.mb_w] {
+            usize::from((state.mb_cbp[mb_addr - state.mb_w] & (1 << (blk8 + 2))) == 0)
+        } else {
+            1
+        };
+        cabac.encode_decision(73 + cond_a + 2 * cond_b, (cbp_luma >> blk8) & 1);
+    }
+
+    let c0_a = usize::from(
+        mb_x > 0 && !state.mb_skip[mb_addr - 1] && (state.mb_cbp[mb_addr - 1] >> 4) != 0,
+    );
+    let c0_b = usize::from(
+        mb_y > 0
+            && !state.mb_skip[mb_addr - state.mb_w]
+            && (state.mb_cbp[mb_addr - state.mb_w] >> 4) != 0,
+    );
+    cabac.encode_decision(77 + c0_a + 2 * c0_b, u8::from(cbp_chroma > 0));
+    if cbp_chroma > 0 {
+        let c1_a = usize::from(
+            mb_x > 0 && !state.mb_skip[mb_addr - 1] && (state.mb_cbp[mb_addr - 1] >> 4) == 2,
+        );
+        let c1_b = usize::from(
+            mb_y > 0
+                && !state.mb_skip[mb_addr - state.mb_w]
+                && (state.mb_cbp[mb_addr - state.mb_w] >> 4) == 2,
+        );
+        cabac.encode_decision(81 + c1_a + 2 * c1_b, u8::from(cbp_chroma == 2));
+    }
+
+    state.mb_cbp[mb_addr] = (cbp_chroma << 4) | cbp_luma;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_and_recon_chroma_cabac(
+    cabac: &mut CabacEncoder,
+    recon: &mut FrameBuf,
+    state: &mut EncState,
+    mb_x: usize,
+    mb_y: usize,
+    qp_c: u8,
+    is_intra: bool,
+    cbp_chroma: u8,
+    u_dc_q: &[i32; 4],
+    u_ac_q: &[[i32; 16]; 4],
+    v_dc_q: &[i32; 4],
+    v_ac_q: &[[i32; 16]; 4],
+) {
+    let mb_addr = mb_y * state.mb_w + mb_x;
+    let mut tc_u = [0u8; 4];
+    let mut tc_v = [0u8; 4];
+
+    if cbp_chroma == 0 {
+        state.cbf_cb_dc[mb_addr] = false;
+        state.cbf_cr_dc[mb_addr] = false;
+        for blk in 0..4usize {
+            let bc = state.bc_idx(mb_x * 2 + (blk & 1), mb_y * 2 + (blk >> 1));
+            state.cbf_cb_ac[bc] = false;
+            state.cbf_cr_ac[bc] = false;
+        }
+    } else {
+        state.cbf_cb_dc[mb_addr] = encode_cabac_block(
+            cabac,
+            state,
+            BlockCat::ChromaDc,
+            mb_x * 2,
+            mb_y * 2,
+            false,
+            is_intra,
+            u_dc_q,
+        );
+        state.cbf_cr_dc[mb_addr] = encode_cabac_block(
+            cabac,
+            state,
+            BlockCat::ChromaDc,
+            mb_x * 2,
+            mb_y * 2,
+            true,
+            is_intra,
+            v_dc_q,
+        );
+        for is_cr in [false, true] {
+            let ac_q = if is_cr { v_ac_q } else { u_ac_q };
+            let tc_arr = if is_cr { &mut tc_v } else { &mut tc_u };
+            for (blk, ac_block) in ac_q.iter().enumerate() {
+                let bx = mb_x * 2 + (blk & 1);
+                let by = mb_y * 2 + (blk >> 1);
+                let bc = state.bc_idx(bx, by);
+                if cbp_chroma == 2 {
+                    let (ac_scan, tc) = zigzag_scan_nz::<15>(ac_block, 1);
+                    let cbf = encode_cabac_block(
+                        cabac,
+                        state,
+                        BlockCat::ChromaAc,
+                        bx,
+                        by,
+                        is_cr,
+                        is_intra,
+                        &ac_scan,
+                    );
+                    if is_cr {
+                        state.cbf_cr_ac[bc] = cbf;
+                    } else {
+                        state.cbf_cb_ac[bc] = cbf;
+                    }
+                    tc_arr[blk] = tc;
+                } else if is_cr {
+                    state.cbf_cr_ac[bc] = false;
+                } else {
+                    state.cbf_cb_ac[bc] = false;
+                }
+            }
+        }
+    }
+
+    recon_chroma_blocks(
+        recon, state, mb_x, mb_y, qp_c, cbp_chroma, u_dc_q, u_ac_q, v_dc_q, v_ac_q, &tc_u, &tc_v,
+    );
+}
+
+fn cbf_ctx_inc(
+    state: &EncState,
+    cat: BlockCat,
+    bx: usize,
+    by: usize,
+    is_cr: bool,
+    is_intra_cur: bool,
+) -> usize {
+    let mb_x = match cat {
+        BlockCat::ChromaDc | BlockCat::ChromaAc => bx / 2,
+        _ => bx / 4,
+    };
+    let mb_y = match cat {
+        BlockCat::ChromaDc | BlockCat::ChromaAc => by / 2,
+        _ => by / 4,
+    };
+    let mb_addr = mb_y * state.mb_w + mb_x;
+
+    match cat {
+        BlockCat::LumaDc16x16 => {
+            let ca = if mb_x == 0 {
+                usize::from(is_intra_cur)
+            } else {
+                let a = mb_addr - 1;
+                usize::from(
+                    !state.mb_skip[a]
+                        && state.mb_is_intra[a]
+                        && !state.mb_is_i_nxn[a]
+                        && state.cbf_luma_dc[a],
+                )
+            };
+            let cb = if mb_y == 0 {
+                usize::from(is_intra_cur)
+            } else {
+                let b = mb_addr - state.mb_w;
+                usize::from(
+                    !state.mb_skip[b]
+                        && state.mb_is_intra[b]
+                        && !state.mb_is_i_nxn[b]
+                        && state.cbf_luma_dc[b],
+                )
+            };
+            ca + 2 * cb
+        }
+        BlockCat::ChromaDc => {
+            let arr = if is_cr {
+                &state.cbf_cr_dc
+            } else {
+                &state.cbf_cb_dc
+            };
+            let ca = if mb_x == 0 {
+                usize::from(is_intra_cur)
+            } else {
+                usize::from(!state.mb_skip[mb_addr - 1] && arr[mb_addr - 1])
+            };
+            let cb = if mb_y == 0 {
+                usize::from(is_intra_cur)
+            } else {
+                usize::from(!state.mb_skip[mb_addr - state.mb_w] && arr[mb_addr - state.mb_w])
+            };
+            ca + 2 * cb
+        }
+        BlockCat::LumaAc16x16 | BlockCat::Luma4x4 => {
+            let ca = if bx == 0 {
+                usize::from(is_intra_cur)
+            } else if (bx & 3) == 0 && state.mb_skip[mb_addr - 1] {
+                0
+            } else {
+                usize::from(state.cbf_luma_ac[state.b4_idx(bx - 1, by)])
+            };
+            let cb = if by == 0 {
+                usize::from(is_intra_cur)
+            } else if (by & 3) == 0 && state.mb_skip[mb_addr - state.mb_w] {
+                0
+            } else {
+                usize::from(state.cbf_luma_ac[state.b4_idx(bx, by - 1)])
+            };
+            ca + 2 * cb
+        }
+        BlockCat::ChromaAc => {
+            let arr = if is_cr {
+                &state.cbf_cr_ac
+            } else {
+                &state.cbf_cb_ac
+            };
+            let ca = if bx == 0 {
+                usize::from(is_intra_cur)
+            } else if (bx & 1) == 0 && state.mb_skip[mb_addr - 1] {
+                0
+            } else {
+                usize::from(arr[state.bc_idx(bx - 1, by)])
+            };
+            let cb = if by == 0 {
+                usize::from(is_intra_cur)
+            } else if (by & 1) == 0 && state.mb_skip[mb_addr - state.mb_w] {
+                0
+            } else {
+                usize::from(arr[state.bc_idx(bx, by - 1)])
+            };
+            ca + 2 * cb
+        }
+    }
+}
+
+fn zigzag_scan_nz<const N: usize>(coeffs: &[i32; 16], offset: usize) -> ([i32; N], u8) {
+    let mut scan = [0i32; N];
+    let mut tc = 0u8;
+    for (k, slot) in scan.iter_mut().enumerate() {
+        let v = coeffs[usize::from(ZIGZAG_4X4[k + offset])];
+        *slot = v;
+        if v != 0 {
+            tc += 1;
+        }
+    }
+    (scan, tc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_cabac_block(
+    cabac: &mut CabacEncoder,
+    state: &EncState,
+    cat: BlockCat,
+    bx: usize,
+    by: usize,
+    is_cr: bool,
+    is_intra_cur: bool,
+    coeffs: &[i32],
+) -> bool {
+    let inc = cbf_ctx_inc(state, cat, bx, by, is_cr, is_intra_cur);
+    let cbf_ctx = 85 + (cat as usize) * 4 + inc;
+
+    let Some(last_nz) = coeffs.iter().rposition(|&c| c != 0) else {
+        cabac.encode_decision(cbf_ctx, 0);
+        return false;
+    };
+    cabac.encode_decision(cbf_ctx, 1);
+
+    let (sig_base, last_base, level_base) = match cat {
+        BlockCat::LumaDc16x16 => (105usize, 166usize, 227usize),
+        BlockCat::LumaAc16x16 => (120, 181, 237),
+        BlockCat::Luma4x4 => (134, 195, 247),
+        BlockCat::ChromaDc => (149, 210, 257),
+        BlockCat::ChromaAc => (152, 213, 266),
+    };
+
+    for (i, &c) in coeffs
+        .iter()
+        .take(coeffs.len().saturating_sub(1))
+        .enumerate()
+    {
+        let sig = u8::from(c != 0);
+        cabac.encode_decision(sig_base + i, sig);
+        if sig != 0 {
+            let is_last = u8::from(i == last_nz);
+            cabac.encode_decision(last_base + i, is_last);
+            if is_last != 0 {
+                break;
+            }
+        }
+    }
+
+    let mut num_eq1 = 0u32;
+    let mut num_gt1 = 0u32;
+    let max_gt1_ctx = if cat == BlockCat::ChromaDc {
+        3u32
+    } else {
+        4u32
+    };
+    for &c in coeffs[..=last_nz].iter().rev() {
+        if c == 0 {
+            continue;
+        }
+        let abs_m1 = c.unsigned_abs() - 1;
+        let ctx_bin0 = level_base
+            + if num_gt1 != 0 {
+                0
+            } else {
+                (1 + num_eq1).min(4) as usize
+            };
+        let ctx_gt0 = level_base + 5 + num_gt1.min(max_gt1_ctx) as usize;
+        cabac.encode_ueg3(abs_m1, ctx_bin0, ctx_gt0);
+        cabac.encode_bypass(u8::from(c < 0));
+        if abs_m1 == 0 {
+            num_eq1 += 1;
+        } else {
+            num_gt1 += 1;
+        }
+    }
+    true
+}
