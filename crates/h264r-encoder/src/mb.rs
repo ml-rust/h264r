@@ -226,6 +226,7 @@ pub(crate) fn recon_p_skip_mb(
     state.mb_skip[mb_addr] = true;
     state.mb_is_intra[mb_addr] = false;
     state.mb_is_i_nxn[mb_addr] = false;
+    state.mb_transform_8x8[mb_addr] = false;
     state.mb_cbp[mb_addr] = 0;
     state.cbf_luma_dc[mb_addr] = false;
     state.cbf_cb_dc[mb_addr] = false;
@@ -524,6 +525,7 @@ pub(crate) fn encode_intra_16x16_mb(
 
     state.mb_is_intra[mb_addr] = true;
     state.mb_is_i_nxn[mb_addr] = false;
+    state.mb_transform_8x8[mb_addr] = false;
     state.mb_skip[mb_addr] = false;
     state.mb_cbp[mb_addr] = (cbp_chroma << 4) | cbp_luma;
     state.intra_chroma_mode[mb_addr] = prep.chroma_mode as u8;
@@ -719,9 +721,10 @@ pub(crate) fn deblock_recon(frame: &mut FrameBuf, state: &EncState, pps: &Pps, q
 
     for mb_y in 0..state.mb_h {
         for mb_x in 0..state.mb_w {
+            let mb_addr = mb_y * state.mb_w + mb_x;
             for ex in 0..4usize {
                 let bx = mb_x * 4 + ex;
-                if bx == 0 {
+                if bx == 0 || ((ex & 1) != 0 && state.mb_transform_8x8[mb_addr]) {
                     continue;
                 }
                 let is_mb_edge = ex == 0;
@@ -759,7 +762,7 @@ pub(crate) fn deblock_recon(frame: &mut FrameBuf, state: &EncState, pps: &Pps, q
             }
             for ey in 0..4usize {
                 let by = mb_y * 4 + ey;
-                if by == 0 {
+                if by == 0 || ((ey & 1) != 0 && state.mb_transform_8x8[mb_addr]) {
                     continue;
                 }
                 let is_mb_edge = ey == 0;

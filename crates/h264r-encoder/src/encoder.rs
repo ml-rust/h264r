@@ -102,7 +102,7 @@ impl Encoder {
             deblocking_filter_control_present_flag: true,
             constrained_intra_pred_flag: false,
             redundant_pic_cnt_present_flag: false,
-            transform_8x8_mode_flag: false,
+            transform_8x8_mode_flag: config.profile == Profile::High,
             second_chroma_qp_index_offset: 0,
             scaling_lists: None,
         };
@@ -290,6 +290,7 @@ pub(crate) struct EncState {
     pub(crate) mb_skip: Vec<bool>,
     pub(crate) mb_is_intra: Vec<bool>,
     pub(crate) mb_is_i_nxn: Vec<bool>,
+    pub(crate) mb_transform_8x8: Vec<bool>,
     pub(crate) intra_4x4_mode: Vec<u8>,
     pub(crate) intra_chroma_mode: Vec<u8>,
     pub(crate) mb_cbp: Vec<u8>,
@@ -320,6 +321,7 @@ impl EncState {
             mb_skip: vec![false; total_mbs],
             mb_is_intra: vec![false; total_mbs],
             mb_is_i_nxn: vec![false; total_mbs],
+            mb_transform_8x8: vec![false; total_mbs],
             intra_4x4_mode: vec![2; b4],
             intra_chroma_mode: vec![0; total_mbs],
             mb_cbp: vec![0; total_mbs],
@@ -344,17 +346,9 @@ impl EncState {
         by * (self.mb_w * 2) + bx
     }
 
-    pub(crate) fn luma_nc(&self, bx: usize, by: usize) -> i8 {
-        let left = if bx > 0 {
-            Some(self.nz_luma[self.b4_idx(bx - 1, by)])
-        } else {
-            None
-        };
-        let top = if by > 0 {
-            Some(self.nz_luma[self.b4_idx(bx, by - 1)])
-        } else {
-            None
-        };
+    fn neighbor_nc(arr: &[u8], stride: usize, bx: usize, by: usize) -> i8 {
+        let left = (bx > 0).then(|| arr[by * stride + bx - 1]);
+        let top = (by > 0).then(|| arr[(by - 1) * stride + bx]);
         match (left, top) {
             (Some(a), Some(b)) => ((u16::from(a) + u16::from(b) + 1) >> 1) as i8,
             (Some(a), None) => a as i8,
@@ -363,24 +357,13 @@ impl EncState {
         }
     }
 
+    pub(crate) fn luma_nc(&self, bx: usize, by: usize) -> i8 {
+        Self::neighbor_nc(&self.nz_luma, self.mb_w * 4, bx, by)
+    }
+
     pub(crate) fn chroma_nc(&self, is_cr: bool, bx: usize, by: usize) -> i8 {
         let arr = if is_cr { &self.nz_cr } else { &self.nz_cb };
-        let left = if bx > 0 {
-            Some(arr[self.bc_idx(bx - 1, by)])
-        } else {
-            None
-        };
-        let top = if by > 0 {
-            Some(arr[self.bc_idx(bx, by - 1)])
-        } else {
-            None
-        };
-        match (left, top) {
-            (Some(a), Some(b)) => ((u16::from(a) + u16::from(b) + 1) >> 1) as i8,
-            (Some(a), None) => a as i8,
-            (None, Some(b)) => b as i8,
-            (None, None) => 0,
-        }
+        Self::neighbor_nc(arr, self.mb_w * 2, bx, by)
     }
 
     pub(crate) fn mvp_16x16(&self, mb_x: usize, mb_y: usize) -> [i16; 2] {
@@ -407,18 +390,16 @@ impl EncState {
         } else {
             None
         };
-        let mut matches = [None; 3];
+        let mut matched_mv = [0i16; 2];
         let mut match_count = 0usize;
         for n in [a, b, c].into_iter().flatten() {
             if n.1 == 0 {
-                matches[match_count] = Some(n.0);
+                matched_mv = n.0;
                 match_count += 1;
             }
         }
-        if match_count == 1
-            && let Some(mv) = matches[0]
-        {
-            return mv;
+        if match_count == 1 {
+            return matched_mv;
         }
         if b.is_none() && c.is_none() {
             return a.map_or([0, 0], |x| x.0);

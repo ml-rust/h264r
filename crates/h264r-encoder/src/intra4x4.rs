@@ -115,7 +115,7 @@ fn gather_intra_4x4_ref_mb(
     }
 }
 
-const fn legal_intra_4x4_modes(has_top: bool, has_left: bool) -> &'static [u8] {
+pub(crate) const fn legal_intra_4x4_modes(has_top: bool, has_left: bool) -> &'static [u8] {
     match (has_top, has_left) {
         (false, false) => &[2],
         (false, true) => &[1, 2, 8],
@@ -226,6 +226,7 @@ pub(crate) fn recon_intra_4x4_mb(
     let mb_addr = mb_y * state.mb_w + mb_x;
     state.mb_is_intra[mb_addr] = true;
     state.mb_is_i_nxn[mb_addr] = true;
+    state.mb_transform_8x8[mb_addr] = false;
     state.mb_skip[mb_addr] = false;
     state.mb_cbp[mb_addr] = (cbp_chroma << 4) | i4x4.cbp_luma;
     state.intra_chroma_mode[mb_addr] = chroma_mode as u8;

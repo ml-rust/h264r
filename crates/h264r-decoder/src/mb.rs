@@ -15,9 +15,7 @@ use h264r_common::intra::pred16::{Intra16x16Ref, predict_16x16};
 use h264r_common::intra::{Intra4x4Mode, Intra16x16Mode, IntraChromaMode};
 use h264r_common::params::{Pps, ScalingLists, Sps};
 use h264r_common::tables::cavlc::{CBP_INTER_420, CBP_INTRA_420};
-use h264r_common::tables::scan::{
-    BLOCK_4X4_INDEX, BLOCK_4X4_XY, ZIGZAG_4X4, ZIGZAG_8X8, chroma_qp,
-};
+use h264r_common::tables::scan::{BLOCK_4X4_XY, ZIGZAG_4X4, ZIGZAG_8X8, chroma_qp};
 use h264r_common::transform::dct4::{add_residual_4x4, inverse_4x4};
 use h264r_common::transform::dct8::{add_residual_8x8, inverse_8x8};
 use h264r_common::transform::hadamard::{hadamard_2x2, inverse_hadamard_4x4};
@@ -132,17 +130,9 @@ impl PictureState {
         by * (self.mb_w * 2) + bx
     }
 
-    fn luma_nc(&self, bx: usize, by: usize) -> i8 {
-        let left = if bx > 0 {
-            Some(self.nz_luma[self.b4_idx(bx - 1, by)])
-        } else {
-            None
-        };
-        let top = if by > 0 {
-            Some(self.nz_luma[self.b4_idx(bx, by - 1)])
-        } else {
-            None
-        };
+    fn neighbor_nc(arr: &[u8], stride: usize, bx: usize, by: usize) -> i8 {
+        let left = (bx > 0).then(|| arr[by * stride + bx - 1]);
+        let top = (by > 0).then(|| arr[(by - 1) * stride + bx]);
         match (left, top) {
             (Some(a), Some(b)) => ((u16::from(a) + u16::from(b) + 1) >> 1) as i8,
             (Some(a), None) => a as i8,
@@ -151,24 +141,13 @@ impl PictureState {
         }
     }
 
+    fn luma_nc(&self, bx: usize, by: usize) -> i8 {
+        Self::neighbor_nc(&self.nz_luma, self.mb_w * 4, bx, by)
+    }
+
     fn chroma_nc(&self, is_cr: bool, bx: usize, by: usize) -> i8 {
         let arr = if is_cr { &self.nz_cr } else { &self.nz_cb };
-        let left = if bx > 0 {
-            Some(arr[self.bc_idx(bx - 1, by)])
-        } else {
-            None
-        };
-        let top = if by > 0 {
-            Some(arr[self.bc_idx(bx, by - 1)])
-        } else {
-            None
-        };
-        match (left, top) {
-            (Some(a), Some(b)) => ((u16::from(a) + u16::from(b) + 1) >> 1) as i8,
-            (Some(a), None) => a as i8,
-            (None, Some(b)) => b as i8,
-            (None, None) => 0,
-        }
+        Self::neighbor_nc(arr, self.mb_w * 2, bx, by)
     }
 
     /// Median motion vector predictor for a 16x16 macroblock (Clause 8.4.1.3.1).
@@ -197,14 +176,16 @@ impl PictureState {
             None
         };
 
-        let mut matches = Vec::new();
+        let mut matched_mv = [0i16; 2];
+        let mut match_count = 0usize;
         for n in [a, b, c].into_iter().flatten() {
             if n.1 == ref_idx {
-                matches.push(n.0);
+                matched_mv = n.0;
+                match_count += 1;
             }
         }
-        if matches.len() == 1 {
-            return matches[0];
+        if match_count == 1 {
+            return matched_mv;
         }
         if b.is_none() && c.is_none() {
             return a.map_or([0, 0], |x| x.0);
@@ -214,6 +195,11 @@ impl PictureState {
         let vc = c.map_or([0, 0], |x| x.0);
         [median3(va[0], vb[0], vc[0]), median3(va[1], vb[1], vc[1])]
     }
+}
+
+#[inline]
+fn apply_qp_delta(cur_qp: &mut u8, qp_delta: i32) {
+    *cur_qp = (i64::from(*cur_qp) + i64::from(qp_delta)).rem_euclid(52) as u8;
 }
 
 #[inline]
@@ -242,7 +228,7 @@ pub fn decode_cavlc_slice(
     while mb_addr < total_mbs {
         if matches!(sh.slice_type, SliceType::P | SliceType::B) {
             let skip_run = r.read_ue("mb_skip_run")? as usize;
-            if mb_addr + skip_run > total_mbs {
+            if skip_run > total_mbs - mb_addr {
                 return Err(Error::InvalidValue {
                     field: "mb_skip_run",
                     value: skip_run as i64,
@@ -608,7 +594,6 @@ fn decode_i_mb_cavlc(
     }
 
     let y_stride = frame.y_stride();
-    let c_stride = frame.c_stride();
 
     if mb_type == 0 {
         // Intra_4x4 or Intra_8x8 (High profile).
@@ -658,8 +643,10 @@ fn decode_i_mb_cavlc(
         }
 
         let chroma_mode_u32 = r.read_ue("intra_chroma_pred_mode")?;
-        let chroma_mode =
-            IntraChromaMode::from_u8(chroma_mode_u32 as u8).ok_or(Error::InvalidValue {
+        let chroma_mode = u8::try_from(chroma_mode_u32)
+            .ok()
+            .and_then(IntraChromaMode::from_u8)
+            .ok_or(Error::InvalidValue {
                 field: "intra_chroma_pred_mode",
                 value: i64::from(chroma_mode_u32),
                 reason: "must be in 0..=3",
@@ -676,7 +663,7 @@ fn decode_i_mb_cavlc(
 
         if cbp_luma != 0 || cbp_chroma != 0 {
             let qp_delta = r.read_se("mb_qp_delta")?;
-            *cur_qp = ((i32::from(*cur_qp) + qp_delta + 52) % 52) as u8;
+            apply_qp_delta(cur_qp, qp_delta);
         }
         state.mb_qp[mb_addr] = *cur_qp;
 
@@ -772,14 +759,16 @@ fn decode_i_mb_cavlc(
         let cbp_luma = if t >= 12 { 15u8 } else { 0u8 };
 
         let chroma_mode_u32 = r.read_ue("intra_chroma_pred_mode")?;
-        let chroma_mode =
-            IntraChromaMode::from_u8(chroma_mode_u32 as u8).ok_or(Error::InvalidValue {
+        let chroma_mode = u8::try_from(chroma_mode_u32)
+            .ok()
+            .and_then(IntraChromaMode::from_u8)
+            .ok_or(Error::InvalidValue {
                 field: "intra_chroma_pred_mode",
                 value: i64::from(chroma_mode_u32),
                 reason: "must be in 0..=3",
             })?;
         let qp_delta = r.read_se("mb_qp_delta")?;
-        *cur_qp = ((i32::from(*cur_qp) + qp_delta + 52) % 52) as u8;
+        apply_qp_delta(cur_qp, qp_delta);
         state.mb_qp[mb_addr] = *cur_qp;
 
         // Predict 16x16 luma.
@@ -851,7 +840,6 @@ fn decode_i_mb_cavlc(
             state.mv_l0[idx] = [0, 0];
         }
     }
-    let _ = c_stride;
     Ok(())
 }
 
@@ -1047,9 +1035,16 @@ pub(crate) fn mc_p_partition(
         operation: "mc_p_partition",
         reason: "missing DPB reference",
     })?;
+    if pw > 16 || ph > 16 {
+        return Err(Error::InvalidState {
+            operation: "mc_p_partition",
+            reason: "partition dimensions exceed 16x16 macroblock",
+        });
+    }
     let y_stride = frame.y_stride();
     let c_stride = frame.c_stride();
-    let mut py_buf = vec![0u8; pw * ph];
+    let mut py_buf = [0u8; 256];
+    let py_slice = &mut py_buf[..pw * ph];
     mc_luma(
         &ref_pic.frame.y,
         ref_pic.frame.y_stride(),
@@ -1059,20 +1054,22 @@ pub(crate) fn mc_p_partition(
         (mb_y * 16 + oy) as i32 * 4 + i32::from(mv[1]),
         pw,
         ph,
-        &mut py_buf,
+        py_slice,
         pw,
     );
     for row in 0..ph {
         let off = (mb_y * 16 + oy + row) * y_stride + mb_x * 16 + ox;
-        frame.y[off..off + pw].copy_from_slice(&py_buf[row * pw..row * pw + pw]);
+        frame.y[off..off + pw].copy_from_slice(&py_slice[row * pw..row * pw + pw]);
     }
 
     let cw = pw / 2;
     let ch = ph / 2;
     let cox = ox / 2;
     let coy = oy / 2;
-    let mut pu_buf = vec![0u8; cw * ch];
-    let mut pv_buf = vec![0u8; cw * ch];
+    let mut pu_buf = [0u8; 64];
+    let mut pv_buf = [0u8; 64];
+    let pu_slice = &mut pu_buf[..cw * ch];
+    let pv_slice = &mut pv_buf[..cw * ch];
     mc_chroma(
         &ref_pic.frame.u,
         ref_pic.frame.c_stride(),
@@ -1082,7 +1079,7 @@ pub(crate) fn mc_p_partition(
         (mb_y * 8 + coy) as i32 * 8 + i32::from(mv[1]),
         cw,
         ch,
-        &mut pu_buf,
+        pu_slice,
         cw,
     );
     mc_chroma(
@@ -1094,13 +1091,13 @@ pub(crate) fn mc_p_partition(
         (mb_y * 8 + coy) as i32 * 8 + i32::from(mv[1]),
         cw,
         ch,
-        &mut pv_buf,
+        pv_slice,
         cw,
     );
     for row in 0..ch {
         let off = (mb_y * 8 + coy + row) * c_stride + mb_x * 8 + cox;
-        frame.u[off..off + cw].copy_from_slice(&pu_buf[row * cw..row * cw + cw]);
-        frame.v[off..off + cw].copy_from_slice(&pv_buf[row * cw..row * cw + cw]);
+        frame.u[off..off + cw].copy_from_slice(&pu_slice[row * cw..row * cw + cw]);
+        frame.v[off..off + cw].copy_from_slice(&pv_slice[row * cw..row * cw + cw]);
     }
 
     for dy in (oy / 4)..((oy + ph) / 4) {
@@ -1118,6 +1115,63 @@ pub(crate) fn mc_p_partition(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_inter_residual_cavlc(
+    r: &mut BitReader<'_>,
+    pps: &Pps,
+    scaling: &ScalingLists,
+    mb_x: usize,
+    mb_y: usize,
+    cur_qp: &mut u8,
+    frame: &mut FrameBuf,
+    state: &mut PictureState,
+) -> Result<()> {
+    let cbp_code = r.read_ue("coded_block_pattern")? as usize;
+    let cbp = *CBP_INTER_420.get(cbp_code).ok_or(Error::InvalidValue {
+        field: "coded_block_pattern",
+        value: cbp_code as i64,
+        reason: "must be in 0..=47",
+    })?;
+    let cbp_luma = cbp & 0x0F;
+    let cbp_chroma = cbp >> 4;
+
+    if cbp_luma != 0 || cbp_chroma != 0 {
+        let qp_delta = r.read_se("mb_qp_delta")?;
+        apply_qp_delta(cur_qp, qp_delta);
+    }
+    state.mb_qp[mb_y * state.mb_w + mb_x] = *cur_qp;
+
+    let y_stride = frame.y_stride();
+    for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
+        let blk8 = blk_idx / 4;
+        if (cbp_luma & (1 << blk8)) != 0 {
+            let px = mb_x * 16 + usize::from(ox);
+            let py = mb_y * 16 + usize::from(oy);
+            let bx = mb_x * 4 + usize::from(ox / 4);
+            let by = mb_y * 4 + usize::from(oy / 4);
+            let nc = state.luma_nc(bx, by);
+            let mut scan_c = [0i32; 16];
+            let tc = decode_cavlc_block(r, nc, 16, &mut scan_c)?;
+            let idx = state.b4_idx(bx, by);
+            state.nz_luma[idx] = tc;
+            state.deblock_info[idx].has_nz_coeff = tc > 0;
+            if tc > 0 {
+                let mut raster = [0i32; 16];
+                for (k, &v) in scan_c.iter().enumerate() {
+                    raster[usize::from(ZIGZAG_4X4[k])] = v;
+                }
+                let dq = dequant_4x4(&raster, *cur_qp, &scaling.scaling_4x4[3]);
+                let res = inverse_4x4(&dq);
+                add_residual_4x4(&mut frame.y[py * y_stride + px..], y_stride, &res);
+            }
+        }
+    }
+
+    decode_chroma_residual_cavlc(
+        r, pps, scaling, mb_x, mb_y, cbp_chroma, *cur_qp, false, frame, state,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1181,7 +1235,6 @@ fn decode_p_mb_cavlc(
     }
 
     // Motion compensation per partition.
-    let y_stride = frame.y_stride();
     let parts: &[(usize, usize, usize, usize)] = match mb_type {
         0 => &[(0, 0, 16, 16)],
         1 => &[(0, 0, 16, 8), (0, 8, 16, 8)],
@@ -1206,50 +1259,8 @@ fn decode_p_mb_cavlc(
         )?;
     }
 
-    // Inter residual (CBP + QP delta + luma/chroma blocks).
-    let cbp_code = r.read_ue("coded_block_pattern")? as usize;
-    let cbp = *CBP_INTER_420.get(cbp_code).ok_or(Error::InvalidValue {
-        field: "coded_block_pattern",
-        value: cbp_code as i64,
-        reason: "must be in 0..=47",
-    })?;
-    let cbp_luma = cbp & 0x0F;
-    let cbp_chroma = cbp >> 4;
-
-    if cbp_luma != 0 || cbp_chroma != 0 {
-        let qp_delta = r.read_se("mb_qp_delta")?;
-        *cur_qp = ((i32::from(*cur_qp) + qp_delta + 52) % 52) as u8;
-    }
-    state.mb_qp[mb_addr] = *cur_qp;
-
-    for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
-        let blk8 = blk_idx / 4;
-        if (cbp_luma & (1 << blk8)) != 0 {
-            let px = mb_x * 16 + usize::from(ox);
-            let py = mb_y * 16 + usize::from(oy);
-            let bx = mb_x * 4 + usize::from(ox / 4);
-            let by = mb_y * 4 + usize::from(oy / 4);
-            let nc = state.luma_nc(bx, by);
-            let mut scan_c = [0i32; 16];
-            let tc = decode_cavlc_block(r, nc, 16, &mut scan_c)?;
-            let idx = state.b4_idx(bx, by);
-            state.nz_luma[idx] = tc;
-            state.deblock_info[idx].has_nz_coeff = tc > 0;
-            if tc > 0 {
-                let mut raster = [0i32; 16];
-                for (k, &v) in scan_c.iter().enumerate() {
-                    raster[usize::from(ZIGZAG_4X4[k])] = v;
-                }
-                let dq = dequant_4x4(&raster, *cur_qp, &scaling.scaling_4x4[3]);
-                let res = inverse_4x4(&dq);
-                add_residual_4x4(&mut frame.y[py * y_stride + px..], y_stride, &res);
-            }
-        }
-    }
-
-    decode_chroma_residual_cavlc(
-        r, pps, scaling, mb_x, mb_y, cbp_chroma, *cur_qp, false, frame, state,
-    )
+    let _ = mb_addr;
+    decode_inter_residual_cavlc(r, pps, scaling, mb_x, mb_y, cur_qp, frame, state)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1280,47 +1291,7 @@ fn decode_b_mb_cavlc(
             frame,
             state,
         )?;
-        let cbp_code = r.read_ue("coded_block_pattern")? as usize;
-        let cbp = *CBP_INTER_420.get(cbp_code).ok_or(Error::InvalidValue {
-            field: "coded_block_pattern",
-            value: cbp_code as i64,
-            reason: "must be in 0..=47",
-        })?;
-        let cbp_luma = cbp & 0x0F;
-        let cbp_chroma = cbp >> 4;
-        if cbp_luma != 0 || cbp_chroma != 0 {
-            let qp_delta = r.read_se("mb_qp_delta")?;
-            *cur_qp = ((i32::from(*cur_qp) + qp_delta + 52) % 52) as u8;
-        }
-        state.mb_qp[mb_y * state.mb_w + mb_x] = *cur_qp;
-        let y_stride = frame.y_stride();
-        for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
-            let blk8 = blk_idx / 4;
-            if (cbp_luma & (1 << blk8)) != 0 {
-                let px = mb_x * 16 + usize::from(ox);
-                let py = mb_y * 16 + usize::from(oy);
-                let bx = mb_x * 4 + usize::from(ox / 4);
-                let by = mb_y * 4 + usize::from(oy / 4);
-                let nc = state.luma_nc(bx, by);
-                let mut scan_c = [0i32; 16];
-                let tc = decode_cavlc_block(r, nc, 16, &mut scan_c)?;
-                let idx = state.b4_idx(bx, by);
-                state.nz_luma[idx] = tc;
-                state.deblock_info[idx].has_nz_coeff = tc > 0;
-                if tc > 0 {
-                    let mut raster = [0i32; 16];
-                    for (k, &v) in scan_c.iter().enumerate() {
-                        raster[usize::from(ZIGZAG_4X4[k])] = v;
-                    }
-                    let dq = dequant_4x4(&raster, *cur_qp, &scaling.scaling_4x4[3]);
-                    let res = inverse_4x4(&dq);
-                    add_residual_4x4(&mut frame.y[py * y_stride + px..], y_stride, &res);
-                }
-            }
-        }
-        return decode_chroma_residual_cavlc(
-            r, pps, scaling, mb_x, mb_y, cbp_chroma, *cur_qp, false, frame, state,
-        );
+        return decode_inter_residual_cavlc(r, pps, scaling, mb_x, mb_y, cur_qp, frame, state);
     }
 
     // B_L0_16x16 (1), B_L1_16x16 (2), B_Bi_16x16 (3): map cleanly onto L0/L1 MC + residual.
@@ -1487,47 +1458,7 @@ fn decode_b_mb_cavlc(
         frame.v[off..off + 8].copy_from_slice(&fv[row * 8..row * 8 + 8]);
     }
 
-    let cbp_code = r.read_ue("coded_block_pattern")? as usize;
-    let cbp = *CBP_INTER_420.get(cbp_code).ok_or(Error::InvalidValue {
-        field: "coded_block_pattern",
-        value: cbp_code as i64,
-        reason: "must be in 0..=47",
-    })?;
-    let cbp_luma = cbp & 0x0F;
-    let cbp_chroma = cbp >> 4;
-    if cbp_luma != 0 || cbp_chroma != 0 {
-        let qp_delta = r.read_se("mb_qp_delta")?;
-        *cur_qp = ((i32::from(*cur_qp) + qp_delta + 52) % 52) as u8;
-    }
-    state.mb_qp[mb_y * state.mb_w + mb_x] = *cur_qp;
-
-    for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
-        let blk8 = blk_idx / 4;
-        if (cbp_luma & (1 << blk8)) != 0 {
-            let px = mb_x * 16 + usize::from(ox);
-            let py = mb_y * 16 + usize::from(oy);
-            let bx = mb_x * 4 + usize::from(ox / 4);
-            let by = mb_y * 4 + usize::from(oy / 4);
-            let nc = state.luma_nc(bx, by);
-            let mut scan_c = [0i32; 16];
-            let tc = decode_cavlc_block(r, nc, 16, &mut scan_c)?;
-            let idx = state.b4_idx(bx, by);
-            state.nz_luma[idx] = tc;
-            state.deblock_info[idx].has_nz_coeff = tc > 0;
-            if tc > 0 {
-                let mut raster = [0i32; 16];
-                for (k, &v) in scan_c.iter().enumerate() {
-                    raster[usize::from(ZIGZAG_4X4[k])] = v;
-                }
-                let dq = dequant_4x4(&raster, *cur_qp, &scaling.scaling_4x4[3]);
-                let res = inverse_4x4(&dq);
-                add_residual_4x4(&mut frame.y[py * y_stride + px..], y_stride, &res);
-            }
-        }
-    }
-    decode_chroma_residual_cavlc(
-        r, pps, scaling, mb_x, mb_y, cbp_chroma, *cur_qp, false, frame, state,
-    )
+    decode_inter_residual_cavlc(r, pps, scaling, mb_x, mb_y, cur_qp, frame, state)
 }
 
 /// Apply ITU-T H.264 Clause 8.7 in-loop deblocking across the decoded picture.
@@ -1548,7 +1479,7 @@ pub fn deblock_picture(frame: &mut FrameBuf, state: &PictureState, pps: &Pps, sh
             // Vertical edges (x = 0, 4, 8, 12 inside MB).
             for ex in 0..4usize {
                 let bx = mb_x * 4 + ex;
-                if bx == 0 {
+                if bx == 0 || ((ex & 1) != 0 && state.mb_transform_8x8[mb_addr]) {
                     continue;
                 }
                 let is_mb_edge = ex == 0;
@@ -1558,6 +1489,23 @@ pub fn deblock_picture(frame: &mut FrameBuf, state: &PictureState, pps: &Pps, sh
                     qp_q
                 };
                 let qp_av = (qp_p + qp_q + 1) >> 1;
+                let deblock_chroma = (ex & 1) == 0;
+                let qp_cb = if deblock_chroma {
+                    (chroma_qp(qp_p, pps.chroma_qp_index_offset)
+                        + chroma_qp(qp_q, pps.chroma_qp_index_offset)
+                        + 1)
+                        >> 1
+                } else {
+                    0
+                };
+                let qp_cr = if deblock_chroma {
+                    (chroma_qp(qp_p, pps.second_chroma_qp_index_offset)
+                        + chroma_qp(qp_q, pps.second_chroma_qp_index_offset)
+                        + 1)
+                        >> 1
+                } else {
+                    0
+                };
                 for ey in 0..4usize {
                     let by = mb_y * 4 + ey;
                     let p_info = &state.deblock_info[state.b4_idx(bx - 1, by)];
@@ -1573,15 +1521,7 @@ pub fn deblock_picture(frame: &mut FrameBuf, state: &PictureState, pps: &Pps, sh
                         alpha,
                         beta,
                     );
-                    if (ex & 1) == 0 {
-                        let qp_cb = (chroma_qp(qp_p, pps.chroma_qp_index_offset)
-                            + chroma_qp(qp_q, pps.chroma_qp_index_offset)
-                            + 1)
-                            >> 1;
-                        let qp_cr = (chroma_qp(qp_p, pps.second_chroma_qp_index_offset)
-                            + chroma_qp(qp_q, pps.second_chroma_qp_index_offset)
-                            + 1)
-                            >> 1;
+                    if deblock_chroma {
                         deblock_chroma_edge_v(
                             &mut frame.u,
                             c_stride,
@@ -1609,7 +1549,7 @@ pub fn deblock_picture(frame: &mut FrameBuf, state: &PictureState, pps: &Pps, sh
             // Horizontal edges (y = 0, 4, 8, 12 inside MB).
             for ey in 0..4usize {
                 let by = mb_y * 4 + ey;
-                if by == 0 {
+                if by == 0 || ((ey & 1) != 0 && state.mb_transform_8x8[mb_addr]) {
                     continue;
                 }
                 let is_mb_edge = ey == 0;
@@ -1619,6 +1559,23 @@ pub fn deblock_picture(frame: &mut FrameBuf, state: &PictureState, pps: &Pps, sh
                     qp_q
                 };
                 let qp_av = (qp_p + qp_q + 1) >> 1;
+                let deblock_chroma = (ey & 1) == 0;
+                let qp_cb = if deblock_chroma {
+                    (chroma_qp(qp_p, pps.chroma_qp_index_offset)
+                        + chroma_qp(qp_q, pps.chroma_qp_index_offset)
+                        + 1)
+                        >> 1
+                } else {
+                    0
+                };
+                let qp_cr = if deblock_chroma {
+                    (chroma_qp(qp_p, pps.second_chroma_qp_index_offset)
+                        + chroma_qp(qp_q, pps.second_chroma_qp_index_offset)
+                        + 1)
+                        >> 1
+                } else {
+                    0
+                };
                 for ex in 0..4usize {
                     let bx = mb_x * 4 + ex;
                     let p_info = &state.deblock_info[state.b4_idx(bx, by - 1)];
@@ -1634,15 +1591,7 @@ pub fn deblock_picture(frame: &mut FrameBuf, state: &PictureState, pps: &Pps, sh
                         alpha,
                         beta,
                     );
-                    if (ey & 1) == 0 {
-                        let qp_cb = (chroma_qp(qp_p, pps.chroma_qp_index_offset)
-                            + chroma_qp(qp_q, pps.chroma_qp_index_offset)
-                            + 1)
-                            >> 1;
-                        let qp_cr = (chroma_qp(qp_p, pps.second_chroma_qp_index_offset)
-                            + chroma_qp(qp_q, pps.second_chroma_qp_index_offset)
-                            + 1)
-                            >> 1;
+                    if deblock_chroma {
                         deblock_chroma_edge_h(
                             &mut frame.u,
                             c_stride,
@@ -1716,7 +1665,6 @@ pub(crate) fn gather_intra_4x4_ref(
     } else {
         128
     };
-    let _ = BLOCK_4X4_INDEX;
     Intra4x4Ref {
         top,
         left,

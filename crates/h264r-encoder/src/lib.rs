@@ -12,6 +12,7 @@ pub mod config;
 pub mod cost;
 pub mod encoder;
 pub mod intra4x4;
+pub mod intra8x8;
 mod mb;
 pub mod me;
 pub mod rate_control;

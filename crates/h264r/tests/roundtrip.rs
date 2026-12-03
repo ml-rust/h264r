@@ -330,3 +330,65 @@ fn intra_4x4_roundtrip_across_profiles_and_qps() {
         }
     }
 }
+
+#[test]
+fn intra_8x8_high_profile_roundtrip() {
+    let w = 64usize;
+    let h = 48usize;
+    for pattern in 0..3u8 {
+        for qp in [0u8, 18, 28, 38] {
+            let mut cfg = Config::new(w as u32, h as u32);
+            cfg.profile = Profile::High;
+            cfg.rate_control = RateControl::Cqp(qp);
+            cfg.gop_length = 4;
+
+            let mut enc = Encoder::new(cfg).unwrap();
+            let avcc = AvccConfig::parse(&enc.config_record().unwrap()).unwrap();
+            let pps_nal = NalUnit::parse(&avcc.pps_nals[0]).unwrap();
+            let pps = Pps::parse(&pps_nal.rbsp, None).unwrap();
+            assert!(
+                pps.transform_8x8_mode_flag,
+                "High profile must enable transform_8x8_mode_flag"
+            );
+
+            let mut dec = Decoder::new();
+            let mut recons = Vec::new();
+            for f in 0..3u8 {
+                let (y, u, v) = match pattern {
+                    0 => make_gradient_i420(w, h, f),
+                    1 => make_textured_i420(w, h, f, true),
+                    _ => make_textured_i420(w, h, f, false),
+                };
+                let view = FrameView::I420 {
+                    width: w as u32,
+                    height: h as u32,
+                    y: &y,
+                    y_stride: w,
+                    u: &u,
+                    u_stride: w / 2,
+                    v: &v,
+                    v_stride: w / 2,
+                };
+                enc.send(view, i64::from(f)).unwrap();
+                recons.push(enc.last_reconstructed_frame().unwrap().clone());
+                let pkt = enc.receive().unwrap();
+                assert_eq!(pkt.is_keyframe, f == 0);
+                dec.send(&pkt.data).unwrap();
+            }
+            dec.flush();
+
+            let mut decoded = Vec::new();
+            while let Some(frame) = dec.receive() {
+                decoded.push(frame);
+            }
+            assert_eq!(decoded.len(), 3);
+            for (idx, (dec_f, enc_r)) in decoded.iter().zip(recons.iter()).enumerate() {
+                assert_eq!(
+                    dec_f.to_i420_bytes(),
+                    enc_r.to_i420_bytes(),
+                    "Intra_8x8 High profile roundtrip mismatch at frame {idx} pattern={pattern} qp={qp}"
+                );
+            }
+        }
+    }
+}
