@@ -38,8 +38,8 @@ This table is the single source of truth on what works. NEVER describe a roadmap
 | Encoder (`h264r-encoder`) | `h264r-encoder` | High (default, CABAC), Main (CABAC), & Constrained Baseline (CAVLC); Intra_4x4 SATD+RD + Intra_16x16 SATD + P_16x16 hex/subpel ME + P_Skip; CAVLC & CABAC I/P writers; shared in-loop recon/deblock; CQP/CRF/ABR; forced IDR; deterministic `rayon` row ME; Intra_8x8 RDO & B-frame lookahead pending | Partial |
 | Public facade (`h264r`) | `h264r` | `Encoder`, `Decoder`, zero-copy `FrameView` (NV12/I420), `Config`, `Packet`, `ColorFacts`, typed `Error` | Implemented |
 | Round-trip & determinism tests | `h264r` | Encoder recon == decoder output byte-for-byte across QP 0–51, High/Main (CABAC) & Constrained Baseline (CAVLC), odd sizes, NV12/I420, `avcC`, CQP/CRF/ABR, `threads=1 == threads=4` | Implemented |
-| JVT conformance & fuzz harnesses | `h264r-decoder`, `fuzz/` | Byte-exact JVT reference YUV sweep, `cargo fuzz` targets | Roadmap |
-| Cross-decode with `ffmpeg` oracle | `h264r` | `h264r` vs `ffmpeg` byte-exact decode check across profiles and B-frames | Roadmap |
+| JVT conformance & fuzz harnesses | `h264r`, `fuzz/` | `H264R_CONFORMANCE_DIR` YUV/MD5 sweep harness (`conformance`), mutation safety (`hardening`), `scripts/conformance/fetch_h264.sh`, and 4 `cargo-fuzz` targets (`nal_parse`, `sps_pps_parse`, `slice_decode`, `stream_decode`) implemented; JVT media sweep runs when `H264R_CONFORMANCE_DIR` is populated | Implemented |
+| Cross-decode with `ffmpeg` oracle | `h264r` | `h264r` vs `ffmpeg` byte-exact I/P decode check across High, Main, and Constrained Baseline (`48x32` and `50x34`, QP 0/18/36/51); B-frame oracle coverage pending | Partial |
 | Optional safe SIMD kernels | `simd` | `fearless_simd` level detection wired; vectorized kernels pending | Roadmap |
 | x264 quality/size report & instruction/alloc benches | benchmarks | PSNR/SSIM/bitrate report; instruction and allocation counts | Roadmap |
 
