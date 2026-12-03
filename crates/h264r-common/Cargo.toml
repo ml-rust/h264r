@@ -1,0 +1,20 @@
+[package]
+name = "h264r-common"
+description = "Shared H.264/AVC syntax, tables, transforms, prediction, and deblocking core for h264r"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+simd = ["dep:fearless_simd"]
+
+[dependencies]
+fearless_simd = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/h264r-common",
+    "crates/h264r-decoder",
+    "crates/h264r-encoder",
+    "crates/h264r",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ml-rust/h264r"
+keywords = ["h264", "avc", "video", "codec", "decoder"]
+categories = ["multimedia::video", "multimedia::encoding"]
+
+[workspace.dependencies]
+h264r-common = { path = "crates/h264r-common", version = "0.1.0" }
+h264r-decoder = { path = "crates/h264r-decoder", version = "0.1.0" }
+h264r-encoder = { path = "crates/h264r-encoder", version = "0.1.0" }
+rayon = "1.12"
+fearless_simd = { version = "1.2", features = ["force_support_fallback"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

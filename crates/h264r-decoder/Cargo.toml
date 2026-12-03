@@ -1,0 +1,22 @@
+[package]
+name = "h264r-decoder"
+description = "Pure-Rust progressive 4:2:0 8-bit H.264/AVC decoder (Constrained Baseline, Main, High)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+threading = ["dep:rayon"]
+simd = ["h264r-common/simd"]
+
+[dependencies]
+h264r-common = { workspace = true }
+rayon = { workspace = true, optional = true }
+
+[lints]
+workspace = true
