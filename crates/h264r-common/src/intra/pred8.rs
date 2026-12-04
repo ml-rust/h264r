@@ -152,7 +152,7 @@ pub fn predict_8x8(mode: Intra4x4Mode, r: &Intra8x8Ref, dst: &mut [u8], stride: 
                     } else if zvr == -1 {
                         avg3(l[0], tl, t[0])
                     } else {
-                        let k = 8 - (y - 2 * x);
+                        let k = 9 - (y - 2 * x);
                         avg3(p[k + 1], p[k], p[k - 1])
                     };
                 }
@@ -177,7 +177,7 @@ pub fn predict_8x8(mode: Intra4x4Mode, r: &Intra8x8Ref, dst: &mut [u8], stride: 
                     } else if zhd == -1 {
                         avg3(l[0], tl, t[0])
                     } else {
-                        let k = 8 + (x - 2 * y);
+                        let k = 7 + (x - 2 * y);
                         avg3(p[k - 1], p[k], p[k + 1])
                     };
                 }
