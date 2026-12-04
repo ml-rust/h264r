@@ -1,0 +1,35 @@
+version: 2
+updates:
+  # Workflows pin every third-party action to a commit SHA. Dependabot reads
+  # the `# vX.Y.Z` comment beside each SHA and opens a PR that moves both when a
+  # newer release ships.
+  #
+  # `dtolnay/rust-toolchain` pins `refs/heads/stable` and must be bumped manually.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions:
+        patterns:
+          - "*"
+    cooldown:
+      default-days: 7
+
+  # Workspace Cargo dependencies. `fuzz/` has its own manifest and stays out of
+  # this list.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      runtime:
+        dependency-type: "production"
+        patterns:
+          - "*"
+      dev:
+        dependency-type: "development"
+        patterns:
+          - "*"
+    cooldown:
+      default-days: 7
