@@ -21,9 +21,9 @@ pub enum RateControl {
 /// Configuration for [`crate::Encoder`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncoderConfig {
-    /// Display width in luma samples (must be > 0).
+    /// Display width in luma samples (must be even and > 0).
     pub width: u32,
-    /// Display height in luma samples (must be > 0).
+    /// Display height in luma samples (must be even and > 0).
     pub height: u32,
     /// Output H.264 profile (`Profile::High` by default, or `Profile::ConstrainedBaseline`).
     pub profile: Profile,
@@ -76,11 +76,25 @@ impl EncoderConfig {
                 reason: "must be in 1..=16384",
             });
         }
+        if !self.width.is_multiple_of(2) {
+            return Err(Error::InvalidValue {
+                field: "width",
+                value: i64::from(self.width),
+                reason: "4:2:0 requires even width",
+            });
+        }
         if self.height == 0 || self.height > 16384 {
             return Err(Error::InvalidValue {
                 field: "height",
                 value: i64::from(self.height),
                 reason: "must be in 1..=16384",
+            });
+        }
+        if !self.height.is_multiple_of(2) {
+            return Err(Error::InvalidValue {
+                field: "height",
+                value: i64::from(self.height),
+                reason: "4:2:0 requires even height",
             });
         }
         if self.gop_length == 0 {

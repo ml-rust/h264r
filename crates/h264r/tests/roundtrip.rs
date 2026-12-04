@@ -521,3 +521,42 @@ fn b_frame_lookahead_roundtrip_and_determinism() {
         }
     }
 }
+
+#[test]
+fn odd_dimensions_rejected_and_2x2_roundtrip() {
+    for (w, h, expected_field) in [(49u32, 32u32, "width"), (48, 33, "height"), (1, 1, "width")] {
+        let err = Encoder::new(Config::new(w, h)).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidValue { field, .. } if field == expected_field),
+            "expected InvalidValue on {expected_field} for {w}x{h}, got {err:?}"
+        );
+    }
+
+    let w = 2usize;
+    let h = 2usize;
+    let (y, u, v) = make_gradient_i420(w, h, 0);
+    let mut cfg = Config::new(w as u32, h as u32);
+    cfg.rate_control = RateControl::Cqp(20);
+    let mut enc = Encoder::new(cfg).unwrap();
+    let view = FrameView::I420 {
+        width: w as u32,
+        height: h as u32,
+        y: &y,
+        y_stride: w,
+        u: &u,
+        u_stride: w / 2,
+        v: &v,
+        v_stride: w / 2,
+    };
+    enc.send(view, 0).unwrap();
+    let recon = enc.last_reconstructed_frame().unwrap().clone();
+    let pkt = enc.receive().unwrap();
+
+    let mut dec = Decoder::new();
+    dec.send(&pkt.data).unwrap();
+    dec.flush();
+    let out = dec.receive().unwrap();
+    assert_eq!(out.width, 2);
+    assert_eq!(out.height, 2);
+    assert_eq!(out.to_i420_bytes(), recon.to_i420_bytes());
+}
