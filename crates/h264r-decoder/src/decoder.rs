@@ -144,6 +144,13 @@ impl Decoder {
 
         let mut r = BitReader::new(&nal.rbsp);
         let sh = SliceHeader::parse(&mut r, nal.header, sps, pps)?;
+        if sh.first_mb_in_slice > 0 {
+            return Err(Error::Unsupported {
+                feature: "first_mb_in_slice",
+                value: i64::from(sh.first_mb_in_slice),
+                reason: "multi-slice pictures are refused",
+            });
+        }
 
         let cur_poc = self.dpb.compute_poc(sps, &sh);
         let ref_l0 = if matches!(sh.slice_type, SliceType::P | SliceType::B) {
@@ -237,4 +244,112 @@ fn peek_slice_pps_id(rbsp: &[u8]) -> Result<u8> {
         });
     }
     Ok(pps_id as u8)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use h264r_common::bits::BitWriter;
+    use h264r_common::nal::NalHeader;
+    use h264r_common::params::ScalingLists;
+    use h264r_common::params::sps::CropRect;
+
+    #[test]
+    fn refuses_multi_slice_picture() {
+        let sps = Sps {
+            profile_idc: 66,
+            constraint_flags: 0xC0,
+            level_idc: 20,
+            id: 0,
+            log2_max_frame_num_minus4: 0,
+            pic_order_cnt_type: 2,
+            log2_max_pic_order_cnt_lsb_minus4: 0,
+            delta_pic_order_always_zero_flag: false,
+            offset_for_non_ref_pic: 0,
+            offset_for_top_to_bottom_field: 0,
+            offset_for_ref_frame: Vec::new(),
+            max_num_ref_frames: 1,
+            gaps_in_frame_num_allowed: false,
+            width_in_mbs: 2,
+            height_in_mbs: 1,
+            direct_8x8_inference_flag: true,
+            crop: CropRect::default(),
+            scaling_matrix_present: false,
+            scaling_lists: ScalingLists::flat(),
+            vui: None,
+        };
+        let pps = Pps {
+            id: 0,
+            sps_id: 0,
+            entropy_coding_mode_flag: false,
+            pic_order_present_flag: false,
+            num_ref_idx_l0_default_active_minus1: 0,
+            num_ref_idx_l1_default_active_minus1: 0,
+            weighted_pred_flag: false,
+            weighted_bipred_idc: 0,
+            pic_init_qp_minus26: 0,
+            pic_init_qs_minus26: 0,
+            chroma_qp_index_offset: 0,
+            deblocking_filter_control_present_flag: false,
+            constrained_intra_pred_flag: false,
+            redundant_pic_cnt_present_flag: false,
+            transform_8x8_mode_flag: false,
+            second_chroma_qp_index_offset: 0,
+            scaling_lists: None,
+        };
+
+        let mut sw = BitWriter::new();
+        sw.write_ue(1); // first_mb_in_slice = 1
+        sw.write_ue(2); // slice_type = I
+        sw.write_ue(0); // pic_parameter_set_id
+        sw.write_bits(0, 4); // frame_num
+        sw.write_ue(0); // idr_pic_id
+        sw.write_bit(false); // no_output_of_prior_pics_flag
+        sw.write_bit(false); // long_term_reference_flag
+        sw.write_se(0); // slice_qp_delta
+        sw.write_rbsp_trailing_bits();
+
+        let sps_nal = NalUnit {
+            header: NalHeader {
+                nal_ref_idc: 3,
+                nal_unit_type: NalUnitType::Sps,
+            },
+            rbsp: sps.write_rbsp(),
+        };
+        let pps_nal = NalUnit {
+            header: NalHeader {
+                nal_ref_idc: 3,
+                nal_unit_type: NalUnitType::Pps,
+            },
+            rbsp: pps.write_rbsp(),
+        };
+        let slice_nal = NalUnit {
+            header: NalHeader {
+                nal_ref_idc: 3,
+                nal_unit_type: NalUnitType::SliceIdr,
+            },
+            rbsp: sw.into_bytes(),
+        };
+
+        let mut stream = Vec::new();
+        for nal in [&sps_nal, &pps_nal, &slice_nal] {
+            stream.extend_from_slice(&[0, 0, 0, 1]);
+            stream.extend_from_slice(&nal.to_raw_bytes());
+        }
+
+        let mut dec = Decoder::new();
+        let err = dec.send(&stream).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Unsupported {
+                    feature: "first_mb_in_slice",
+                    value: 1,
+                    ..
+                }
+            ),
+            "expected Unsupported first_mb_in_slice=1, got {err:?}"
+        );
+    }
 }
