@@ -32,17 +32,20 @@ enum BlockCat {
     Luma8x8 = 5,
 }
 
-struct CabacSliceCtx<'a> {
-    pps: &'a Pps,
-    sh: &'a SliceHeader,
-    scaling: &'a ScalingLists,
-    dpb: &'a Dpb,
-    ref_l0: &'a [usize],
-    first_mb: usize,
-    cur_qp: u8,
+pub(crate) struct CabacSliceCtx<'a> {
+    pub(crate) pps: &'a Pps,
+    pub(crate) sh: &'a SliceHeader,
+    pub(crate) scaling: &'a ScalingLists,
+    pub(crate) dpb: &'a Dpb,
+    pub(crate) ref_l0: &'a [usize],
+    pub(crate) ref_l1: &'a [usize],
+    pub(crate) first_mb: usize,
+    pub(crate) cur_qp: u8,
+    pub(crate) cur_poc: i32,
+    pub(crate) direct_8x8_inference_flag: bool,
 }
 
-/// Decode all macroblocks of a CABAC I or P slice into `frame` and `state`.
+/// Decode all macroblocks of a CABAC I, P, or B slice into `frame` and `state`.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_cabac_slice(
     cabac: &mut CabacDecoder<'_>,
@@ -51,16 +54,10 @@ pub fn decode_cabac_slice(
     sh: &SliceHeader,
     dpb: &Dpb,
     ref_l0: &[usize],
+    ref_l1: &[usize],
     frame: &mut FrameBuf,
     state: &mut PictureState,
 ) -> Result<()> {
-    if sh.slice_type == SliceType::B {
-        return Err(Error::Unsupported {
-            feature: "cabac_b_slice",
-            value: 1,
-            reason: "CABAC B-slice macroblock decoding is not yet implemented",
-        });
-    }
     let total_mbs = state.mb_w * state.mb_h;
     let first_mb = sh.first_mb_in_slice as usize;
     let mut ctx = CabacSliceCtx {
@@ -69,10 +66,16 @@ pub fn decode_cabac_slice(
         scaling: pps.scaling_lists.as_ref().unwrap_or(&sps.scaling_lists),
         dpb,
         ref_l0,
+        ref_l1,
         first_mb,
         cur_qp: sh.slice_qp_y,
+        cur_poc: state.cur_poc,
+        direct_8x8_inference_flag: sps.direct_8x8_inference_flag,
     };
     state.prev_qp_delta_nz = false;
+    if sh.slice_type == SliceType::B {
+        return crate::cabac_b::decode_b_slice_cabac(cabac, &mut ctx, frame, state);
+    }
 
     let mut mb_addr = first_mb;
     loop {
@@ -112,16 +115,21 @@ pub fn decode_cabac_slice(
 }
 
 #[inline]
-fn mb_avail_a(mb_x: usize, mb_addr: usize, first_mb: usize) -> Option<usize> {
+pub(crate) fn mb_avail_a(mb_x: usize, mb_addr: usize, first_mb: usize) -> Option<usize> {
     (mb_x > 0 && mb_addr > first_mb).then(|| mb_addr - 1)
 }
 
 #[inline]
-fn mb_avail_b(mb_y: usize, mb_w: usize, mb_addr: usize, first_mb: usize) -> Option<usize> {
+pub(crate) fn mb_avail_b(
+    mb_y: usize,
+    mb_w: usize,
+    mb_addr: usize,
+    first_mb: usize,
+) -> Option<usize> {
     (mb_y > 0 && mb_addr >= first_mb + mb_w).then(|| mb_addr - mb_w)
 }
 
-fn mb_ctx_inc(
+pub(crate) fn mb_ctx_inc(
     state: &PictureState,
     mb_x: usize,
     mb_y: usize,
@@ -134,21 +142,31 @@ fn mb_ctx_inc(
     ca + cb
 }
 
-fn b4_avail_a(state: &PictureState, bx: usize, by: usize, first_mb: usize) -> Option<usize> {
+pub(crate) fn b4_avail_a(
+    state: &PictureState,
+    bx: usize,
+    by: usize,
+    first_mb: usize,
+) -> Option<usize> {
     if bx == 0 || ((bx & 3) == 0 && (by / 4) * state.mb_w + (bx / 4) - 1 < first_mb) {
         return None;
     }
     Some(state.b4_idx(bx - 1, by))
 }
 
-fn b4_avail_b(state: &PictureState, bx: usize, by: usize, first_mb: usize) -> Option<usize> {
+pub(crate) fn b4_avail_b(
+    state: &PictureState,
+    bx: usize,
+    by: usize,
+    first_mb: usize,
+) -> Option<usize> {
     if by == 0 || ((by & 3) == 0 && (by / 4 - 1) * state.mb_w + (bx / 4) < first_mb) {
         return None;
     }
     Some(state.b4_idx(bx, by - 1))
 }
 
-fn b4_avail_c_or_d(
+pub(crate) fn b4_avail_c_or_d(
     state: &PictureState,
     bx: usize,
     by: usize,
@@ -180,8 +198,10 @@ fn median3(a: i16, b: i16, c: i16) -> i16 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mvp_partition(
+pub(crate) fn mvp_partition_list(
     state: &PictureState,
+    mv_list: &[[i16; 2]],
+    ref_idx_list: &[i8],
     bx: usize,
     by: usize,
     pw4: usize,
@@ -190,10 +210,9 @@ fn mvp_partition(
     part_idx: usize,
     first_mb: usize,
 ) -> [i16; 2] {
-    let a = b4_avail_a(state, bx, by, first_mb).map(|i| (state.mv_l0[i], state.ref_idx_l0[i]));
-    let b = b4_avail_b(state, bx, by, first_mb).map(|i| (state.mv_l0[i], state.ref_idx_l0[i]));
-    let c = b4_avail_c_or_d(state, bx, by, pw4, first_mb)
-        .map(|i| (state.mv_l0[i], state.ref_idx_l0[i]));
+    let a = b4_avail_a(state, bx, by, first_mb).map(|i| (mv_list[i], ref_idx_list[i]));
+    let b = b4_avail_b(state, bx, by, first_mb).map(|i| (mv_list[i], ref_idx_list[i]));
+    let c = b4_avail_c_or_d(state, bx, by, pw4, first_mb).map(|i| (mv_list[i], ref_idx_list[i]));
 
     if (mb_type == 1 && part_idx == 0) || (mb_type == 2 && part_idx == 1) {
         let dir = if mb_type == 1 { b } else { c };
@@ -233,7 +252,32 @@ fn mvp_partition(
     [median3(va[0], vb[0], vc[0]), median3(va[1], vb[1], vc[1])]
 }
 
-fn decode_i16x16_suffix(
+#[allow(clippy::too_many_arguments)]
+fn mvp_partition(
+    state: &PictureState,
+    bx: usize,
+    by: usize,
+    pw4: usize,
+    ref_idx: i8,
+    mb_type: u32,
+    part_idx: usize,
+    first_mb: usize,
+) -> [i16; 2] {
+    mvp_partition_list(
+        state,
+        &state.mv_l0,
+        &state.ref_idx_l0,
+        bx,
+        by,
+        pw4,
+        ref_idx,
+        mb_type,
+        part_idx,
+        first_mb,
+    )
+}
+
+pub(crate) fn decode_i16x16_suffix(
     cabac: &mut CabacDecoder<'_>,
     luma_c: usize,
     c0: usize,
@@ -313,45 +357,52 @@ fn decode_sub_mb_type_p(cabac: &mut CabacDecoder<'_>) -> Result<u8> {
     }
 }
 
-fn decode_ref_idx_l0_cabac(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_ref_idx_cabac(
     cabac: &mut CabacDecoder<'_>,
     state: &PictureState,
-    num_ref_l0: u8,
+    ref_idx_list: &[i8],
+    num_ref: u8,
+    field: &'static str,
     bx: usize,
     by: usize,
     first_mb: usize,
 ) -> Result<u32> {
-    if num_ref_l0 <= 1 {
+    if num_ref <= 1 {
         return Ok(0);
     }
-    let inc = |pos: Option<usize>| usize::from(pos.is_some_and(|i| state.ref_idx_l0[i] > 0));
+    let inc = |pos: Option<usize>| {
+        usize::from(pos.is_some_and(|i| !state.b4_is_direct[i] && ref_idx_list[i] > 0))
+    };
     let ctx0 = 54
         + inc(b4_avail_a(state, bx, by, first_mb))
         + 2 * inc(b4_avail_b(state, bx, by, first_mb));
-    let val = cabac.decode_unary(u32::from(num_ref_l0 - 1), "ref_idx_l0", |b| match b {
+    let val = cabac.decode_unary(u32::from(num_ref - 1), field, |b| match b {
         0 => ctx0,
         1 => 58,
         _ => 59,
     })?;
-    if val >= u32::from(num_ref_l0) {
+    if val >= u32::from(num_ref) {
         return Err(Error::InvalidValue {
-            field: "ref_idx_l0",
+            field,
             value: i64::from(val),
-            reason: "exceeds num_ref_idx_l0_active",
+            reason: "exceeds active reference list length",
         });
     }
     Ok(val)
 }
 
-fn decode_mvd_l0_cabac(
+pub(crate) fn decode_mvd_comp(
     cabac: &mut CabacDecoder<'_>,
     state: &PictureState,
+    mvd_list: &[[i16; 2]],
     bx: usize,
     by: usize,
     first_mb: usize,
+    field: &'static str,
 ) -> Result<[i16; 2]> {
-    let mvd_a = b4_avail_a(state, bx, by, first_mb).map_or([0, 0], |i| state.mvd_l0[i]);
-    let mvd_b = b4_avail_b(state, bx, by, first_mb).map_or([0, 0], |i| state.mvd_l0[i]);
+    let mvd_a = b4_avail_a(state, bx, by, first_mb).map_or([0, 0], |i| mvd_list[i]);
+    let mvd_b = b4_avail_b(state, bx, by, first_mb).map_or([0, 0], |i| mvd_list[i]);
     let mut out = [0i16; 2];
     for (comp, base) in [(0usize, 40usize), (1usize, 47usize)] {
         let abs_sum = u32::from(mvd_a[comp].unsigned_abs()) + u32::from(mvd_b[comp].unsigned_abs());
@@ -364,7 +415,7 @@ fn decode_mvd_l0_cabac(
         };
         let v = cabac.decode_ueg0(base, inc0)?;
         out[comp] = i16::try_from(v).map_err(|_| Error::InvalidValue {
-            field: "mvd_l0",
+            field,
             value: i64::from(v),
             reason: "out of i16 range",
         })?;
@@ -689,10 +740,17 @@ fn mark_intra_4x4_blocks(state: &mut PictureState, mb_x: usize, mb_y: usize) {
         for dx in 0..4 {
             let idx = state.b4_idx(mb_x * 4 + dx, mb_y * 4 + dy);
             state.deblock_info[idx].is_intra = true;
+            state.deblock_info[idx].ref_poc = [None, None];
+            state.deblock_info[idx].mv = [[0, 0], [0, 0]];
             state.ref_idx_l0[idx] = -1;
             state.ref_poc_l0[idx] = None;
             state.mv_l0[idx] = [0, 0];
             state.mvd_l0[idx] = [0, 0];
+            state.ref_idx_l1[idx] = -1;
+            state.ref_poc_l1[idx] = None;
+            state.mv_l1[idx] = [0, 0];
+            state.mvd_l1[idx] = [0, 0];
+            state.b4_is_direct[idx] = false;
         }
     }
 }
@@ -754,6 +812,7 @@ fn decode_i_pcm_cabac(
     state.mb_is_pcm[mb_addr] = true;
     state.mb_transform_8x8[mb_addr] = false;
     state.mb_skip[mb_addr] = false;
+    state.mb_is_direct[mb_addr] = false;
     state.mb_cbp[mb_addr] = 0x2F;
     state.cbf_luma_dc[mb_addr] = true;
     state.cbf_cb_dc[mb_addr] = true;
@@ -782,7 +841,7 @@ fn decode_i_pcm_cabac(
     cabac.reinit_after_pcm()
 }
 
-fn decode_i_mb_body(
+pub(crate) fn decode_i_mb_body(
     cabac: &mut CabacDecoder<'_>,
     ctx: &mut CabacSliceCtx<'_>,
     mb_x: usize,
@@ -798,6 +857,7 @@ fn decode_i_mb_body(
     state.mb_is_intra[mb_addr] = true;
     state.mb_is_pcm[mb_addr] = false;
     state.mb_skip[mb_addr] = false;
+    state.mb_is_direct[mb_addr] = false;
     if mb_type == 0 {
         decode_i_nxn_cabac(cabac, ctx, mb_x, mb_y, frame, state)?;
     } else {
@@ -1175,8 +1235,7 @@ fn decode_chroma_residual_cabac(
             let mut cbf = false;
             if cbp_chroma == 2 {
                 let mut ac = [0i32; 15];
-                let tc;
-                (cbf, tc) = decode_cabac_block(
+                let (c, tc) = decode_cabac_block(
                     cabac,
                     state,
                     ctx,
@@ -1187,6 +1246,7 @@ fn decode_chroma_residual_cabac(
                     is_intra,
                     &mut ac,
                 )?;
+                cbf = c;
                 let (dst_ac, dst_tc) = if is_cr {
                     (&mut ac_v[blk], &mut tc_v[blk])
                 } else {
@@ -1238,6 +1298,7 @@ fn decode_p_mb_body(
     state.mb_is_i_nxn[mb_addr] = false;
     state.mb_is_pcm[mb_addr] = false;
     state.mb_skip[mb_addr] = false;
+    state.mb_is_direct[mb_addr] = false;
     state.cbf_luma_dc[mb_addr] = false;
 
     let mut sub_mb_types = [0u8; 4];
@@ -1256,10 +1317,12 @@ fn decode_p_mb_body(
 
     let mut ref_indices = [0u32; 4];
     for (p, &(ox, oy, pw, ph)) in parts.iter().enumerate() {
-        let r_idx = decode_ref_idx_l0_cabac(
+        let r_idx = decode_ref_idx_cabac(
             cabac,
             state,
+            &state.ref_idx_l0,
             ctx.sh.num_ref_idx_l0_active,
+            "ref_idx_l0",
             mb_x * 4 + ox / 4,
             mb_y * 4 + oy / 4,
             ctx.first_mb,
@@ -1297,7 +1360,7 @@ fn decode_p_mb_body(
                 p,
                 ctx.first_mb,
             );
-            let mvd = decode_mvd_l0_cabac(cabac, state, bx, by, ctx.first_mb)?;
+            let mvd = decode_mvd_comp(cabac, state, &state.mvd_l0, bx, by, ctx.first_mb, "mvd_l0")?;
             let mv = [mvp[0].wrapping_add(mvd[0]), mvp[1].wrapping_add(mvd[1])];
             for dy in (py / 4)..((py + sph) / 4) {
                 for dx in (px / 4)..((px + spw) / 4) {
@@ -1322,8 +1385,21 @@ fn decode_p_mb_body(
         }
     }
 
-    let (cbp_luma, cbp_chroma) = decode_cbp_cabac(cabac, state, mb_x, mb_y, ctx.first_mb)?;
     let no_sub_lt_8x8 = mb_type != 3 || sub_mb_types.iter().all(|&s| s == 0);
+    decode_inter_residual_cabac(cabac, ctx, mb_x, mb_y, no_sub_lt_8x8, frame, state)
+}
+
+pub(crate) fn decode_inter_residual_cabac(
+    cabac: &mut CabacDecoder<'_>,
+    ctx: &mut CabacSliceCtx<'_>,
+    mb_x: usize,
+    mb_y: usize,
+    no_sub_lt_8x8: bool,
+    frame: &mut FrameBuf,
+    state: &mut PictureState,
+) -> Result<()> {
+    let mb_addr = mb_y * state.mb_w + mb_x;
+    let (cbp_luma, cbp_chroma) = decode_cbp_cabac(cabac, state, mb_x, mb_y, ctx.first_mb)?;
     let use_8x8 = ctx.pps.transform_8x8_mode_flag
         && no_sub_lt_8x8
         && cbp_luma != 0

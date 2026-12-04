@@ -6,4 +6,4 @@ pub mod weight;
 
 pub use chroma::mc_chroma;
 pub use luma::mc_luma;
-pub use weight::{WeightParam, apply_bi_weight, apply_uni_weight, avg_pred};
+pub use weight::{WeightParam, apply_bi_weight, apply_uni_weight, avg_pred, implicit_weights};

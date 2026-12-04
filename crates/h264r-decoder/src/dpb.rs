@@ -34,10 +34,18 @@ pub struct DpbPicture {
     pub ref_status: RefStatus,
     /// Whether this picture still needs to be emitted in display order.
     pub needed_for_output: bool,
-    /// Per-4x4 motion vector field (for temporal B_Direct collocated lookup).
+    /// Per-4x4 L0 motion vector field (for temporal B_Direct collocated lookup).
     pub mv_l0: Vec<[i16; 2]>,
+    /// Per-4x4 L0 reference index (`-1` = unused, for spatial `colZeroFlag`).
+    pub ref_idx_l0: Vec<i8>,
     /// Per-4x4 L0 reference POC (for temporal B_Direct).
     pub ref_poc_l0: Vec<Option<i32>>,
+    /// Per-4x4 L1 motion vector field (for collocated B_Direct lookup).
+    pub mv_l1: Vec<[i16; 2]>,
+    /// Per-4x4 L1 reference index (`-1` = unused).
+    pub ref_idx_l1: Vec<i8>,
+    /// Per-4x4 L1 reference POC.
+    pub ref_poc_l1: Vec<Option<i32>>,
 }
 
 /// Decoded Picture Buffer and POC state machine.

@@ -102,7 +102,7 @@ fuzz_target!(|data: &[u8]| {
             return;
         };
         let _ = decode_cabac_slice(
-            &mut cabac, &sps, &pps, &sh, &dpb, &ref_l0, &mut frame, &mut state,
+            &mut cabac, &sps, &pps, &sh, &dpb, &ref_l0, &ref_l1, &mut frame, &mut state,
         );
     } else {
         let _ = decode_cavlc_slice(

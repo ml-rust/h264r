@@ -169,6 +169,7 @@ impl Decoder {
             sps.height_in_mbs as usize,
             sh.slice_qp_y,
         );
+        state.cur_poc = cur_poc;
 
         if pps.entropy_coding_mode_flag {
             // Byte-align before CABAC slice data (consumes cabac_alignment_one_bit padding).
@@ -181,7 +182,7 @@ impl Decoder {
                 sh.slice_qp_y,
             )?;
             decode_cabac_slice(
-                &mut cabac, sps, pps, &sh, &self.dpb, &ref_l0, &mut frame, &mut state,
+                &mut cabac, sps, pps, &sh, &self.dpb, &ref_l0, &ref_l1, &mut frame, &mut state,
             )?;
         } else {
             decode_cavlc_slice(
@@ -198,7 +199,11 @@ impl Decoder {
             ref_status: RefStatus::Unused,
             needed_for_output: true,
             mv_l0: state.mv_l0,
+            ref_idx_l0: state.ref_idx_l0,
             ref_poc_l0: state.ref_poc_l0,
+            mv_l1: state.mv_l1,
+            ref_idx_l1: state.ref_idx_l1,
+            ref_poc_l1: state.ref_poc_l1,
         };
         self.dpb.insert_picture(sps, &sh, dpb_pic)?;
         Ok(())

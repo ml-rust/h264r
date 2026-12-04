@@ -33,6 +33,8 @@ pub struct PictureState {
     pub mb_w: usize,
     /// Height in macroblocks.
     pub mb_h: usize,
+    /// Current picture POC (for temporal direct and implicit weighted bipred).
+    pub cur_poc: i32,
     /// Per-4x4-block non-zero coefficient counts for luma (`4*mb_w * 4*mb_h`).
     pub nz_luma: Vec<u8>,
     /// Per-4x4-block non-zero coefficient counts for Cb and Cr (`2*mb_w * 2*mb_h` each).
@@ -65,6 +67,18 @@ pub struct PictureState {
     pub ref_poc_l0: Vec<Option<i32>>,
     /// Per-4x4 L0 reference index (`-1` = unused).
     pub ref_idx_l0: Vec<i8>,
+    /// Per-4x4 L1 motion vector (for L1 prediction and MVP).
+    pub mv_l1: Vec<[i16; 2]>,
+    /// Per-4x4 L1 motion vector difference (for CABAC `mvd_l1` context).
+    pub mvd_l1: Vec<[i16; 2]>,
+    /// Per-4x4 L1 reference POC.
+    pub ref_poc_l1: Vec<Option<i32>>,
+    /// Per-4x4 L1 reference index (`-1` = unused).
+    pub ref_idx_l1: Vec<i8>,
+    /// Per-MB direct (`B_Skip` or `B_Direct_16x16`) flag.
+    pub mb_is_direct: Vec<bool>,
+    /// Per-4x4 direct (`B_Skip`, `B_Direct_16x16`, or `B_Direct_8x8`) flag.
+    pub b4_is_direct: Vec<bool>,
     /// Per-MB `coded_block_flag` for `Intra_16x16` Luma DC.
     pub cbf_luma_dc: Vec<bool>,
     /// Per-4x4 `coded_block_flag` for Luma AC / Luma 4x4.
@@ -93,6 +107,7 @@ impl PictureState {
         Self {
             mb_w,
             mb_h,
+            cur_poc: 0,
             nz_luma: vec![0; b4_count],
             nz_cb: vec![0; bc_count],
             nz_cr: vec![0; bc_count],
@@ -109,6 +124,12 @@ impl PictureState {
             mvd_l0: vec![[0, 0]; b4_count],
             ref_poc_l0: vec![None; b4_count],
             ref_idx_l0: vec![-1; b4_count],
+            mv_l1: vec![[0, 0]; b4_count],
+            mvd_l1: vec![[0, 0]; b4_count],
+            ref_poc_l1: vec![None; b4_count],
+            ref_idx_l1: vec![-1; b4_count],
+            mb_is_direct: vec![false; total_mbs],
+            b4_is_direct: vec![false; b4_count],
             cbf_luma_dc: vec![false; total_mbs],
             cbf_luma_ac: vec![false; b4_count],
             cbf_cb_dc: vec![false; total_mbs],
@@ -152,26 +173,38 @@ impl PictureState {
 
     /// Median motion vector predictor for a 16x16 macroblock (Clause 8.4.1.3.1).
     pub(crate) fn mvp_16x16(&self, mb_x: usize, mb_y: usize, ref_idx: i8) -> [i16; 2] {
+        self.mvp_16x16_list(&self.mv_l0, &self.ref_idx_l0, mb_x, mb_y, ref_idx)
+    }
+
+    /// Median motion vector predictor for a 16x16 macroblock on either L0 or L1 (Clause 8.4.1.3.1).
+    pub(crate) fn mvp_16x16_list(
+        &self,
+        mv_list: &[[i16; 2]],
+        ref_idx_list: &[i8],
+        mb_x: usize,
+        mb_y: usize,
+        ref_idx: i8,
+    ) -> [i16; 2] {
         let bx = mb_x * 4;
         let by = mb_y * 4;
         let a = if bx > 0 {
             let idx = self.b4_idx(bx - 1, by);
-            Some((self.mv_l0[idx], self.ref_idx_l0[idx]))
+            Some((mv_list[idx], ref_idx_list[idx]))
         } else {
             None
         };
         let b = if by > 0 {
             let idx = self.b4_idx(bx, by - 1);
-            Some((self.mv_l0[idx], self.ref_idx_l0[idx]))
+            Some((mv_list[idx], ref_idx_list[idx]))
         } else {
             None
         };
         let c = if by > 0 && bx + 4 < self.mb_w * 4 {
             let idx = self.b4_idx(bx + 4, by - 1);
-            Some((self.mv_l0[idx], self.ref_idx_l0[idx]))
+            Some((mv_list[idx], ref_idx_list[idx]))
         } else if by > 0 && bx > 0 {
             let idx = self.b4_idx(bx - 1, by - 1);
-            Some((self.mv_l0[idx], self.ref_idx_l0[idx]))
+            Some((mv_list[idx], ref_idx_list[idx]))
         } else {
             None
         };
