@@ -40,19 +40,23 @@ pub(crate) fn encode_cbp_cabac(
 ) {
     let mb_addr = mb_y * state.mb_w + mb_x;
     for blk8 in 0..4usize {
-        let cond_a = if (blk8 & 1) != 0 {
+        let cond_a = if (blk8 & 1) == 1 {
             usize::from((cbp_luma & (1 << (blk8 - 1))) == 0)
-        } else if mb_x > 0 && !state.mb_skip[mb_addr - 1] {
-            usize::from((state.mb_cbp[mb_addr - 1] & (1 << (blk8 + 1))) == 0)
-        } else {
+        } else if mb_x == 0 {
+            0
+        } else if state.mb_skip[mb_addr - 1] {
             1
+        } else {
+            usize::from((state.mb_cbp[mb_addr - 1] & (1 << (blk8 + 1))) == 0)
         };
         let cond_b = if blk8 >= 2 {
             usize::from((cbp_luma & (1 << (blk8 - 2))) == 0)
-        } else if mb_y > 0 && !state.mb_skip[mb_addr - state.mb_w] {
-            usize::from((state.mb_cbp[mb_addr - state.mb_w] & (1 << (blk8 + 2))) == 0)
-        } else {
+        } else if mb_y == 0 {
+            0
+        } else if state.mb_skip[mb_addr - state.mb_w] {
             1
+        } else {
+            usize::from((state.mb_cbp[mb_addr - state.mb_w] & (1 << (blk8 + 2))) == 0)
         };
         cabac.encode_decision(73 + cond_a + 2 * cond_b, (cbp_luma >> blk8) & 1);
     }

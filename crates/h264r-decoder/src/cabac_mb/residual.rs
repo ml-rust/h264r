@@ -37,12 +37,18 @@ pub(super) fn decode_cbp_cabac(
         let ca = usize::from(if (blk8 & 1) != 0 {
             (cbp_luma & (1 << (blk8 - 1))) == 0
         } else {
-            avail_a.is_none_or(|a| state.mb_skip[a] || (state.mb_cbp[a] & (1 << (blk8 + 1))) == 0)
+            avail_a.is_some_and(|a| {
+                !state.mb_is_pcm[a]
+                    && (state.mb_skip[a] || (state.mb_cbp[a] & (1 << (blk8 + 1))) == 0)
+            })
         });
         let cb = usize::from(if blk8 >= 2 {
             (cbp_luma & (1 << (blk8 - 2))) == 0
         } else {
-            avail_b.is_none_or(|b| state.mb_skip[b] || (state.mb_cbp[b] & (1 << (blk8 + 2))) == 0)
+            avail_b.is_some_and(|b| {
+                !state.mb_is_pcm[b]
+                    && (state.mb_skip[b] || (state.mb_cbp[b] & (1 << (blk8 + 2))) == 0)
+            })
         });
         if cabac.decode_decision(73 + ca + 2 * cb)? != 0 {
             cbp_luma |= 1 << blk8;
