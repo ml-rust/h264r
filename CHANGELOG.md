@@ -4,6 +4,7 @@ All user-visible changes to `h264r` are documented here.
 
 ## [Unreleased]
 
+- `h264r-decoder`, `h264r-encoder`, `h264r`: add CABAC B-slice decoding (`cabac_b` with spatial and temporal direct, `B_L0_16x16`, `B_L1_16x16`, `B_Bi_16x16`, I-in-B, and weighted bi-prediction), encoder B-frame lookahead with POC/DTS/PTS reordering and CABAC B-slice encoding (`b_frame`), and B-frame round-trip, determinism, and `ffmpeg` oracle tests.
 - `h264r-encoder`, `h264r-decoder`: add High-profile `Intra_8x8` SATD+RD mode decision (`intra8x8`), `transform_8x8_mode_flag` CABAC I/P parity (`cabac_mb`), and Clause 8.7.1 8x8 deblocking edge skip.
 - `h264r-common`, `h264r-encoder`: add safe `fearless_simd` kernels (`sad_16x16`, `satd_4x4`, `inverse_4x4`, `add_residual_4x4`) behind the `simd` feature, matching scalar output bit for bit across `Level::new()` and `Level::fallback()`.
 - `h264r`: add `quality_report` example (Y/U/V PSNR, 8x8 Y-SSIM, bitrate across High/Main/Constrained Baseline and `--bench` mode) and `scripts/bench/{quality_report,perf_report}.sh`.

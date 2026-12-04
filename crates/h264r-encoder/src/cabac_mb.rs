@@ -87,9 +87,9 @@ pub(crate) fn encode_i_slice_cabac(
     .to_raw_bytes()
 }
 
-/// Encode a non-IDR P-slice using CABAC (`P_Skip` and `P_L0_16x16`).
+/// Encode a non-IDR P-slice using CABAC and return `(nal_bytes, mv_l0, ref_idx_l0)`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_p_slice_cabac(
+pub(crate) fn encode_p_slice_cabac_with_state(
     src: &FrameBuf,
     ref_pic: &FrameBuf,
     recon: &mut FrameBuf,
@@ -99,7 +99,7 @@ pub(crate) fn encode_p_slice_cabac(
     poc_lsb: u32,
     qp: u8,
     threads: usize,
-) -> Vec<u8> {
+) -> (Vec<u8>, Vec<[i16; 2]>, Vec<i8>) {
     let mb_w = sps.width_in_mbs as usize;
     let mb_h = sps.height_in_mbs as usize;
     let total_mbs = mb_w * mb_h;
@@ -133,14 +133,15 @@ pub(crate) fn encode_p_slice_cabac(
     w.write_bytes(&cabac.into_bytes());
     deblock_recon(recon, &state, pps, qp);
 
-    NalUnit {
+    let nal = NalUnit {
         header: NalHeader {
             nal_ref_idc: 2,
             nal_unit_type: NalUnitType::SliceNonIdr,
         },
         rbsp: w.into_bytes(),
     }
-    .to_raw_bytes()
+    .to_raw_bytes();
+    (nal, state.mv_l0, state.ref_idx_l0)
 }
 
 fn encode_intra_chroma_pred_mode_cabac(
@@ -169,7 +170,7 @@ fn encode_intra_chroma_pred_mode_cabac(
     state.intra_chroma_mode[mb_addr] = cm;
 }
 
-fn encode_use_8x8_cabac(
+pub(crate) fn encode_use_8x8_cabac(
     cabac: &mut CabacEncoder,
     state: &mut EncState,
     mb_x: usize,
@@ -450,35 +451,7 @@ fn encode_p16x16_mb_cabac(
         prep.mv[0].wrapping_sub(prep.mvp[0]),
         prep.mv[1].wrapping_sub(prep.mvp[1]),
     ];
-    let bx0 = mb_x * 4;
-    let by0 = mb_y * 4;
-    let mvd_a = if bx0 > 0 {
-        state.mvd_l0[state.b4_idx(bx0 - 1, by0)]
-    } else {
-        [0, 0]
-    };
-    let mvd_b = if by0 > 0 {
-        state.mvd_l0[state.b4_idx(bx0, by0 - 1)]
-    } else {
-        [0, 0]
-    };
-    for (comp, base) in [(0usize, 40usize), (1usize, 47usize)] {
-        let abs_sum = u32::from(mvd_a[comp].unsigned_abs()) + u32::from(mvd_b[comp].unsigned_abs());
-        let inc0 = if abs_sum < 3 {
-            0
-        } else if abs_sum <= 32 {
-            1
-        } else {
-            2
-        };
-        cabac.encode_ueg0(i32::from(mvd[comp]), base, inc0);
-    }
-    for dy in 0..4 {
-        for dx in 0..4 {
-            let idx = state.b4_idx(bx0 + dx, by0 + dy);
-            state.mvd_l0[idx] = mvd;
-        }
-    }
+    encode_mvd_comp_cabac(cabac, &mut state.mvd_l0, state.mb_w, mb_x, mb_y, mvd);
 
     encode_cbp_cabac(cabac, state, mb_x, mb_y, cbp_luma, cbp_chroma);
     if pps.transform_8x8_mode_flag && cbp_luma != 0 {
@@ -496,7 +469,46 @@ fn encode_p16x16_mb_cabac(
     encode_and_recon_chroma_cabac(cabac, recon, state, mb_x, mb_y, qp_c, false, &prep.chroma);
 }
 
-fn encode_cbp_cabac(
+pub(crate) fn encode_mvd_comp_cabac(
+    cabac: &mut CabacEncoder,
+    mvd_list: &mut [[i16; 2]],
+    mb_w: usize,
+    mb_x: usize,
+    mb_y: usize,
+    mvd: [i16; 2],
+) {
+    let bx0 = mb_x * 4;
+    let by0 = mb_y * 4;
+    let stride = mb_w * 4;
+    let mvd_a = if bx0 > 0 {
+        mvd_list[by0 * stride + bx0 - 1]
+    } else {
+        [0, 0]
+    };
+    let mvd_b = if by0 > 0 {
+        mvd_list[(by0 - 1) * stride + bx0]
+    } else {
+        [0, 0]
+    };
+    for (comp, base) in [(0usize, 40usize), (1usize, 47usize)] {
+        let abs_sum = u32::from(mvd_a[comp].unsigned_abs()) + u32::from(mvd_b[comp].unsigned_abs());
+        let inc0 = if abs_sum < 3 {
+            0
+        } else if abs_sum <= 32 {
+            1
+        } else {
+            2
+        };
+        cabac.encode_ueg0(i32::from(mvd[comp]), base, inc0);
+    }
+    for dy in 0..4 {
+        for dx in 0..4 {
+            mvd_list[(by0 + dy) * stride + bx0 + dx] = mvd;
+        }
+    }
+}
+
+pub(crate) fn encode_cbp_cabac(
     cabac: &mut CabacEncoder,
     state: &mut EncState,
     mb_x: usize,
@@ -547,7 +559,7 @@ fn encode_cbp_cabac(
     state.mb_cbp[mb_addr] = (cbp_chroma << 4) | cbp_luma;
 }
 
-fn encode_luma_4x4_blocks_cabac(
+pub(crate) fn encode_luma_4x4_blocks_cabac(
     cabac: &mut CabacEncoder,
     state: &mut EncState,
     mb_x: usize,
@@ -582,7 +594,7 @@ fn encode_luma_4x4_blocks_cabac(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_and_recon_chroma_cabac(
+pub(crate) fn encode_and_recon_chroma_cabac(
     cabac: &mut CabacEncoder,
     recon: &mut FrameBuf,
     state: &mut EncState,

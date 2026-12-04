@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod b_frame;
 pub mod cabac_mb;
 pub mod cabac_write;
 pub mod cavlc_write;

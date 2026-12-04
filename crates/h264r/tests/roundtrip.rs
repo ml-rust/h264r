@@ -3,7 +3,9 @@
 #![cfg(all(feature = "decoder", feature = "encoder"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use h264r::{AvccConfig, ColorFacts, Config, Decoder, Encoder, FrameView, Profile, RateControl};
+use h264r::{
+    AvccConfig, ColorFacts, Config, Decoder, Encoder, Error, FrameView, Profile, RateControl,
+};
 use h264r_common::bits::BitReader;
 use h264r_common::nal::NalUnit;
 use h264r_common::nal::annexb::split_annexb;
@@ -387,6 +389,133 @@ fn intra_8x8_high_profile_roundtrip() {
                     dec_f.to_i420_bytes(),
                     enc_r.to_i420_bytes(),
                     "Intra_8x8 High profile roundtrip mismatch at frame {idx} pattern={pattern} qp={qp}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn b_frame_lookahead_roundtrip_and_determinism() {
+    for bad_profile in [Profile::Baseline, Profile::ConstrainedBaseline] {
+        let mut bad = Config::new(48, 32);
+        bad.profile = bad_profile;
+        bad.b_frames = 1;
+        assert!(matches!(
+            Encoder::new(bad).unwrap_err(),
+            Error::InvalidValue {
+                field: "b_frames",
+                ..
+            }
+        ));
+    }
+    let mut too_many = Config::new(48, 32);
+    too_many.b_frames = 16;
+    assert!(matches!(
+        Encoder::new(too_many).unwrap_err(),
+        Error::InvalidValue {
+            field: "b_frames",
+            value: 16,
+            ..
+        }
+    ));
+
+    for profile in [Profile::High, Profile::Main] {
+        for (w, h) in [(48usize, 32usize), (50usize, 34usize)] {
+            let cw = w.div_ceil(2);
+            let run_encode = |threads: usize| -> (Vec<_>, Vec<_>) {
+                let mut cfg = Config::new(w as u32, h as u32);
+                cfg.profile = profile;
+                cfg.b_frames = 2;
+                cfg.num_refs = 2;
+                cfg.gop_length = 8;
+                cfg.rate_control = RateControl::Cqp(22);
+                cfg.threads = threads;
+
+                let mut enc = Encoder::new(cfg).unwrap();
+                for f in 0..8u8 {
+                    let phase = if f <= 1 { 0 } else { f };
+                    let (y, u, v) = make_textured_i420(w, h, phase, true);
+                    let view = FrameView::I420 {
+                        width: w as u32,
+                        height: h as u32,
+                        y: &y,
+                        y_stride: w,
+                        u: &u,
+                        u_stride: cw,
+                        v: &v,
+                        v_stride: cw,
+                    };
+                    enc.send(view, i64::from(f)).unwrap();
+                }
+                enc.flush().unwrap();
+
+                let mut pkts = Vec::new();
+                while let Some(pkt) = enc.receive() {
+                    pkts.push(pkt);
+                }
+                let recons = enc
+                    .last_reconstructed_frames()
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (pkts, recons)
+            };
+
+            let (pkts1, recons1) = run_encode(1);
+            let (pkts4, _) = run_encode(4);
+            assert_eq!(
+                pkts1, pkts4,
+                "B-frame output must be invariant to thread count for {profile:?} {w}x{h}"
+            );
+            assert_eq!(pkts1.len(), 8);
+            assert_eq!(recons1.len(), 8);
+
+            let pts_order: Vec<i64> = pkts1.iter().map(|p| p.pts).collect();
+            assert_eq!(pts_order, vec![0, 3, 1, 2, 6, 4, 5, 7]);
+            assert!(pkts1[0].is_keyframe);
+            assert!(pkts1[1..].iter().all(|p| !p.is_keyframe));
+            for &(idx, expected_ref_idc) in &[
+                (1usize, 2u8),
+                (2, 0),
+                (3, 0),
+                (4, 2),
+                (5, 0),
+                (6, 0),
+                (7, 2),
+            ] {
+                let nals = split_annexb(&pkts1[idx].data);
+                let nal = NalUnit::parse(nals[0]).unwrap();
+                assert_eq!(nal.header.nal_ref_idc, expected_ref_idc);
+            }
+            for pkt in &pkts1 {
+                assert!(pkt.dts <= pkt.pts, "dts={} > pts={}", pkt.dts, pkt.pts);
+            }
+            for pair in pkts1.windows(2) {
+                assert!(
+                    pair[0].dts < pair[1].dts,
+                    "non-monotonic dts: {} >= {}",
+                    pair[0].dts,
+                    pair[1].dts
+                );
+            }
+
+            let mut dec = Decoder::new();
+            for pkt in &pkts1 {
+                dec.send(&pkt.data).unwrap();
+            }
+            dec.flush();
+
+            let mut decoded = Vec::new();
+            while let Some(frame) = dec.receive() {
+                decoded.push(frame);
+            }
+            assert_eq!(decoded.len(), 8);
+            for (idx, (dec_f, enc_r)) in decoded.iter().zip(recons1.iter()).enumerate() {
+                assert_eq!(
+                    dec_f.to_i420_bytes(),
+                    enc_r.to_i420_bytes(),
+                    "B-frame roundtrip mismatch at display frame {idx} profile={profile:?} {w}x{h}"
                 );
             }
         }

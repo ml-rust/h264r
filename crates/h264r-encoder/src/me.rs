@@ -15,7 +15,7 @@ pub struct MeResult {
 }
 
 #[inline]
-fn mv_cost(mv: [i16; 2], mvp: [i16; 2], lambda: u32) -> u32 {
+pub(crate) fn mv_cost(mv: [i16; 2], mvp: [i16; 2], lambda: u32) -> u32 {
     let dx = (i32::from(mv[0]) - i32::from(mvp[0])).unsigned_abs();
     let dy = (i32::from(mv[1]) - i32::from(mvp[1])).unsigned_abs();
     let bits_x = if dx == 0 {

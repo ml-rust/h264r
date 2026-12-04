@@ -125,6 +125,38 @@ fn p_skip_mv(state: &EncState, mb_x: usize, mb_y: usize, mvp: [i16; 2]) -> [i16;
     if zero_a || zero_b { [0, 0] } else { mvp }
 }
 
+pub(crate) fn quant_inter_luma_mb(
+    src: &FrameBuf,
+    pred_y: &[u8; 256],
+    mb_x: usize,
+    mb_y: usize,
+    qp: u8,
+) -> ([[i32; 16]; 16], u8) {
+    let y_stride = src.y_stride();
+    let mut luma_q = [[0i32; 16]; 16];
+    let mut cbp_luma = 0u8;
+    for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
+        let mut diff = [0i16; 16];
+        for r in 0..4 {
+            for c in 0..4 {
+                let s = src.y[(mb_y * 16 + usize::from(oy) + r) * y_stride
+                    + mb_x * 16
+                    + usize::from(ox)
+                    + c];
+                let p = pred_y[(usize::from(oy) + r) * 16 + usize::from(ox) + c];
+                diff[r * 4 + c] = i16::from(s) - i16::from(p);
+            }
+        }
+        let fwd = forward_4x4(&diff);
+        let q = quant_4x4(&fwd, qp, false, &FLAT_SCALING_4X4);
+        if q.iter().any(|&v| v != 0) {
+            cbp_luma |= 1 << (blk_idx / 4);
+        }
+        luma_q[blk_idx] = q;
+    }
+    (luma_q, cbp_luma)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_p_mb(
     src: &FrameBuf,
@@ -137,7 +169,6 @@ pub(crate) fn prepare_p_mb(
     qp_c: u8,
 ) -> InterPPrep {
     let mvp = state.mvp_16x16(mb_x, mb_y);
-    let y_stride = src.y_stride();
     let mut pred_y = [0u8; 256];
     let mut pred_u = [0u8; 64];
     let mut pred_v = [0u8; 64];
@@ -178,27 +209,7 @@ pub(crate) fn prepare_p_mb(
         8,
     );
 
-    let mut luma_q = [[0i32; 16]; 16];
-    let mut cbp_luma = 0u8;
-    for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
-        let mut diff = [0i16; 16];
-        for r in 0..4 {
-            for c in 0..4 {
-                let s = src.y[(mb_y * 16 + usize::from(oy) + r) * y_stride
-                    + mb_x * 16
-                    + usize::from(ox)
-                    + c];
-                let p = pred_y[(usize::from(oy) + r) * 16 + usize::from(ox) + c];
-                diff[r * 4 + c] = i16::from(s) - i16::from(p);
-            }
-        }
-        let fwd = forward_4x4(&diff);
-        let q = quant_4x4(&fwd, qp, false, &FLAT_SCALING_4X4);
-        if q.iter().any(|&v| v != 0) {
-            cbp_luma |= 1 << (blk_idx / 4);
-        }
-        luma_q[blk_idx] = q;
-    }
+    let (luma_q, cbp_luma) = quant_inter_luma_mb(src, &pred_y, mb_x, mb_y, qp);
     let chroma = quant_chroma_mb(src, &pred_u, &pred_v, mb_x, mb_y, qp_c, false);
     let skip_mv = p_skip_mv(state, mb_x, mb_y, mvp);
     InterPPrep {
@@ -563,7 +574,7 @@ pub(crate) fn encode_intra_16x16_mb(
     write_and_recon_chroma(w, recon, state, mb_x, mb_y, qp_c, &prep.chroma);
 }
 
-fn quant_chroma_mb(
+pub(crate) fn quant_chroma_mb(
     src: &FrameBuf,
     pred_u: &[u8; 64],
     pred_v: &[u8; 64],

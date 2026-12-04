@@ -161,3 +161,55 @@ fn h264r_matches_ffmpeg_byte_for_byte() {
         }
     }
 }
+
+#[test]
+fn h264r_b_frames_match_ffmpeg_byte_for_byte() {
+    if !has_ffmpeg() {
+        eprintln!("skipping ffmpeg_oracle: ffmpeg not found on PATH");
+        return;
+    }
+
+    for profile in [Profile::High, Profile::Main] {
+        for qp in [0u8, 18, 36, 51] {
+            for (w, h) in [(48usize, 32usize), (50usize, 34usize)] {
+                let mut cfg = Config::new(w as u32, h as u32);
+                cfg.profile = profile;
+                cfg.b_frames = 2;
+                cfg.num_refs = 2;
+                cfg.rate_control = RateControl::Cqp(qp);
+                cfg.gop_length = 8;
+
+                let mut enc = Encoder::new(cfg).unwrap();
+                let mut bitstream = Vec::new();
+                let cw = w.div_ceil(2);
+
+                for f in 0..8u8 {
+                    let phase = if f <= 1 { 0 } else { f };
+                    let (y, u, v) = make_mixed_i420(w, h, phase);
+                    let view = FrameView::I420 {
+                        width: w as u32,
+                        height: h as u32,
+                        y: &y,
+                        y_stride: w,
+                        u: &u,
+                        u_stride: cw,
+                        v: &v,
+                        v_stride: cw,
+                    };
+                    enc.send(view, i64::from(f)).unwrap();
+                }
+                enc.flush().unwrap();
+                while let Some(pkt) = enc.receive() {
+                    bitstream.extend_from_slice(&pkt.data);
+                }
+
+                let h264r_yuv = decode_with_h264r(&bitstream);
+                let ffmpeg_yuv = decode_with_ffmpeg(&bitstream).unwrap();
+                assert_eq!(
+                    h264r_yuv, ffmpeg_yuv,
+                    "B-frame YUV mismatch vs ffmpeg for profile={profile:?} qp={qp} {w}x{h}"
+                );
+            }
+        }
+    }
+}

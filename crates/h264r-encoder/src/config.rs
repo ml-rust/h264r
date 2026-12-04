@@ -29,7 +29,7 @@ pub struct EncoderConfig {
     pub profile: Profile,
     /// Fixed IDR keyframe period in frames (>= 1).
     pub gop_length: u32,
-    /// Maximum consecutive B-frames (`0` for Constrained Baseline).
+    /// Maximum consecutive B-frames (`0..=15`; must be `0` for Baseline / Constrained Baseline).
     pub b_frames: u8,
     /// Number of reference frames (`1..=16`).
     pub num_refs: u8,
@@ -97,11 +97,22 @@ impl EncoderConfig {
                 reason: "must be in 1..=16",
             });
         }
-        if self.profile == Profile::ConstrainedBaseline && self.b_frames > 0 {
+        if self.b_frames > 15 {
             return Err(Error::InvalidValue {
                 field: "b_frames",
                 value: i64::from(self.b_frames),
-                reason: "Constrained Baseline does not allow B-frames",
+                reason: "must be in 0..=15",
+            });
+        }
+        if matches!(
+            self.profile,
+            Profile::Baseline | Profile::ConstrainedBaseline
+        ) && self.b_frames > 0
+        {
+            return Err(Error::InvalidValue {
+                field: "b_frames",
+                value: i64::from(self.b_frames),
+                reason: "Baseline and Constrained Baseline do not allow B-frames",
             });
         }
         if self.fps_num == 0 || self.fps_den == 0 {
@@ -141,7 +152,10 @@ impl EncoderConfig {
     /// Derive a compliant H.264 `level_idc` from resolution.
     #[must_use]
     pub const fn level_idc(&self) -> u8 {
-        let mbs = self.width.div_ceil(16) * self.height.div_ceil(16);
+        let mbs = self
+            .width
+            .div_ceil(16)
+            .saturating_mul(self.height.div_ceil(16));
         if mbs <= 396 {
             20
         } else if mbs <= 1620 {

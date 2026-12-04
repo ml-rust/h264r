@@ -1,6 +1,6 @@
 //! Stateful deterministic H.264/AVC encoder (`Encoder`).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use h264r_common::bits::BitWriter;
 use h264r_common::deblock::BlockDeblockInfo;
@@ -25,6 +25,8 @@ use crate::mb::{
 use crate::me::search_16x16;
 use crate::rate_control::RateController;
 
+type AnchorMotion = (Vec<[i16; 2]>, Vec<Option<i32>>);
+
 /// Deterministic pure-Rust H.264/AVC encoder.
 #[derive(Debug)]
 pub struct Encoder {
@@ -35,10 +37,18 @@ pub struct Encoder {
     pps_nal: Vec<u8>,
     rc: RateController,
     frame_index: u64,
+    gop_display_idx: u32,
     frame_num: u32,
     idr_pic_id: u32,
     force_keyframe: bool,
     ref_frame: Option<FrameBuf>,
+    ref_poc: i32,
+    past_anchor_mv: Option<AnchorMotion>,
+    lookahead: VecDeque<(FrameBuf, u32)>,
+    dts_queue: VecDeque<i64>,
+    last_dts: Option<i64>,
+    last_recon: Option<FrameBuf>,
+    recon_by_pts: BTreeMap<i64, FrameBuf>,
     packets: VecDeque<Packet>,
 }
 
@@ -46,6 +56,23 @@ impl Encoder {
     /// Create and validate a new encoder for `config`.
     pub fn new(config: EncoderConfig) -> Result<Self> {
         config.validate()?;
+        let has_b = config.b_frames > 0;
+        let max_num_ref_frames = if has_b {
+            config.num_refs.max(2)
+        } else {
+            config.num_refs
+        };
+        let log2_max_pic_order_cnt_lsb_minus4 = if has_b { 4 } else { 2 };
+        let bitstream_restriction = if has_b {
+            let max_reorder = u32::from(config.b_frames);
+            let max_buf = (u32::from(config.num_refs).max(2) + 1)
+                .max(max_reorder)
+                .min(16);
+            Some((max_reorder, max_buf))
+        } else {
+            Some((0, u32::from(config.num_refs).max(2)))
+        };
+
         let (profile_idc, constraint_flags) = config.profile.to_idc_and_flags();
         let width_in_mbs = config.width.div_ceil(16);
         let height_in_mbs = config.height.div_ceil(16);
@@ -60,10 +87,7 @@ impl Encoder {
         let vui = Vui::from_color_and_timing(
             config.color,
             Some((config.fps_den, config.fps_num.saturating_mul(2), true)),
-            Some((
-                u32::from(config.b_frames),
-                u32::from(config.num_refs).max(2),
-            )),
+            bitstream_restriction,
         );
         let sps = Sps {
             profile_idc,
@@ -72,12 +96,12 @@ impl Encoder {
             id: 0,
             log2_max_frame_num_minus4: 0,
             pic_order_cnt_type: 0,
-            log2_max_pic_order_cnt_lsb_minus4: 2,
+            log2_max_pic_order_cnt_lsb_minus4,
             delta_pic_order_always_zero_flag: false,
             offset_for_non_ref_pic: 0,
             offset_for_top_to_bottom_field: 0,
             offset_for_ref_frame: Vec::new(),
-            max_num_ref_frames: config.num_refs,
+            max_num_ref_frames,
             gaps_in_frame_num_allowed: false,
             width_in_mbs,
             height_in_mbs,
@@ -133,10 +157,18 @@ impl Encoder {
             pps_nal,
             rc,
             frame_index: 0,
+            gop_display_idx: 0,
             frame_num: 0,
             idr_pic_id: 0,
             force_keyframe: false,
             ref_frame: None,
+            ref_poc: 0,
+            past_anchor_mv: None,
+            lookahead: VecDeque::new(),
+            dts_queue: VecDeque::new(),
+            last_dts: None,
+            last_recon: None,
+            recon_by_pts: BTreeMap::new(),
             packets: VecDeque::new(),
         })
     }
@@ -162,7 +194,19 @@ impl Encoder {
     /// Return the encoder's own last in-loop reconstructed frame (for round-trip checks).
     #[must_use]
     pub fn last_reconstructed_frame(&self) -> Option<&FrameBuf> {
-        self.ref_frame.as_ref()
+        self.last_recon.as_ref()
+    }
+
+    /// Return recent in-loop reconstructed frames ordered by presentation timestamp (`pts`).
+    #[must_use]
+    pub fn last_reconstructed_frames(&self) -> Vec<&FrameBuf> {
+        self.recon_by_pts.values().collect()
+    }
+
+    /// Return the in-loop reconstructed frame for `pts`, if retained in recent history.
+    #[must_use]
+    pub fn reconstructed_frame(&self, pts: i64) -> Option<&FrameBuf> {
+        self.recon_by_pts.get(&pts)
     }
 
     /// Submit one borrowed frame (`NV12` or `I420`) with presentation timestamp `pts`.
@@ -183,13 +227,48 @@ impl Encoder {
             || self.ref_frame.is_none();
         self.force_keyframe = false;
 
+        if self.config.b_frames == 0 {
+            return self.send_zero_delay(&src, pts, is_idr);
+        }
+
+        if self.dts_queue.is_empty() {
+            self.dts_queue.push_back(pts.saturating_sub(1));
+        }
+        self.dts_queue.push_back(pts);
+
+        if is_idr {
+            self.flush()?;
+            return self.encode_idr_frame(&src, pts);
+        }
+
+        self.lookahead.push_back((src, self.gop_display_idx));
+        self.gop_display_idx += 1;
+        self.frame_index += 1;
+        if self.lookahead.len() > usize::from(self.config.b_frames) {
+            self.emit_mini_gop()?;
+        }
+        Ok(())
+    }
+
+    /// Receive the next encoded packet, if available.
+    pub fn receive(&mut self) -> Option<Packet> {
+        self.packets.pop_front()
+    }
+
+    /// Flush any lookahead frames in decode order (no-op when `b_frames == 0`).
+    pub fn flush(&mut self) -> Result<()> {
+        while !self.lookahead.is_empty() {
+            self.emit_mini_gop()?;
+        }
+        Ok(())
+    }
+
+    fn send_zero_delay(&mut self, src: &FrameBuf, pts: i64, is_idr: bool) -> Result<()> {
         if is_idr {
             self.frame_num = 0;
         }
         let poc_lsb = (self.frame_num * 2) % self.sps.max_pic_order_cnt_lsb();
-
-        // Estimate frame SATD complexity for CRF/ABR QP selection.
-        let frame_satd = estimate_frame_satd(&src, self.ref_frame.as_ref());
+        let frame_satd = estimate_frame_satd(src, self.ref_frame.as_ref());
         let qp = self.rc.choose_qp(frame_satd, is_idr);
 
         let mut recon = FrameBuf::new(
@@ -199,7 +278,7 @@ impl Encoder {
             pts,
         )?;
         let slice_nal = if is_idr {
-            let nal = encode_i_slice(&src, &mut recon, &self.sps, &self.pps, self.idr_pic_id, qp);
+            let nal = encode_i_slice(src, &mut recon, &self.sps, &self.pps, self.idr_pic_id, qp);
             self.idr_pic_id = (self.idr_pic_id + 1) & 1;
             nal
         } else {
@@ -208,7 +287,7 @@ impl Encoder {
                 reason: "missing reference frame",
             })?;
             encode_p_slice(
-                &src,
+                src,
                 ref_pic,
                 &mut recon,
                 &self.sps,
@@ -220,24 +299,12 @@ impl Encoder {
             )
         };
 
-        let mut nals: Vec<&[u8]> = Vec::with_capacity(3);
-        if is_idr && self.config.annexb {
-            nals.push(&self.sps_nal);
-            nals.push(&self.pps_nal);
-        }
-        nals.push(&slice_nal);
-
-        let data = if self.config.annexb {
-            write_annexb(&nals)
-        } else {
-            write_length_prefixed(&nals, 4)?
-        };
-
+        let data = self.package_nals(is_idr, &slice_nal)?;
         self.rc.update(data.len() * 8);
         self.frame_index += 1;
         self.frame_num = (self.frame_num + 1) % self.sps.max_frame_num();
-        self.ref_frame = Some(recon);
-
+        self.ref_frame = Some(recon.clone());
+        self.record_recon(pts, recon);
         self.packets.push_back(Packet {
             data,
             pts,
@@ -248,29 +315,195 @@ impl Encoder {
         Ok(())
     }
 
-    /// Receive the next encoded packet, if available.
-    pub fn receive(&mut self) -> Option<Packet> {
-        self.packets.pop_front()
+    fn encode_idr_frame(&mut self, src: &FrameBuf, pts: i64) -> Result<()> {
+        self.frame_num = 0;
+        self.gop_display_idx = 0;
+        let frame_satd = estimate_frame_satd(src, None);
+        let qp = self.rc.choose_qp(frame_satd, true);
+
+        let mut recon = FrameBuf::new(
+            self.config.width,
+            self.config.height,
+            self.config.color,
+            pts,
+        )?;
+        let slice_nal = encode_i_slice(src, &mut recon, &self.sps, &self.pps, self.idr_pic_id, qp);
+        self.idr_pic_id = (self.idr_pic_id + 1) & 1;
+
+        let data = self.package_nals(true, &slice_nal)?;
+        self.rc.update(data.len() * 8);
+        let dts = self.next_dts(pts);
+
+        self.frame_index += 1;
+        self.frame_num = 1 % self.sps.max_frame_num();
+        self.gop_display_idx = 1;
+        self.ref_poc = 0;
+        self.past_anchor_mv = None;
+        self.ref_frame = Some(recon.clone());
+        self.record_recon(pts, recon);
+        self.packets.push_back(Packet {
+            data,
+            pts,
+            dts,
+            is_keyframe: true,
+            qp,
+        });
+        Ok(())
     }
 
-    /// Flush any lookahead frames (no-op when `b_frames == 0`).
-    pub fn flush(&mut self) -> Result<()> {
+    fn emit_mini_gop(&mut self) -> Result<()> {
+        let Some((anchor_src, anchor_disp_idx)) = self.lookahead.pop_back() else {
+            return Ok(());
+        };
+        let past_ref = self.ref_frame.take().ok_or(Error::InvalidState {
+            operation: "emit_mini_gop",
+            reason: "missing past reference frame",
+        })?;
+        let past_poc = self.ref_poc;
+        let anchor_poc = (anchor_disp_idx as i32).wrapping_mul(2);
+        let anchor_pts = anchor_src.pts;
+        let anchor_poc_lsb = (anchor_disp_idx * 2) % self.sps.max_pic_order_cnt_lsb();
+        let anchor_satd = estimate_frame_satd(&anchor_src, Some(&past_ref));
+        let anchor_qp = self.rc.choose_qp(anchor_satd, false);
+
+        let mut anchor_recon = FrameBuf::new(
+            self.config.width,
+            self.config.height,
+            self.config.color,
+            anchor_pts,
+        )?;
+        let (p_nal, anchor_mv_l0, anchor_ref_idx_l0) = encode_p_slice_with_state(
+            &anchor_src,
+            &past_ref,
+            &mut anchor_recon,
+            &self.sps,
+            &self.pps,
+            self.frame_num,
+            anchor_poc_lsb,
+            anchor_qp,
+            self.config.threads,
+        );
+        let anchor_ref_poc_l0: Vec<Option<i32>> = anchor_ref_idx_l0
+            .iter()
+            .map(|&r| (r >= 0).then_some(past_poc))
+            .collect();
+        self.past_anchor_mv = Some((anchor_mv_l0, anchor_ref_poc_l0));
+
+        let p_data = self.package_nals(false, &p_nal)?;
+        self.rc.update(p_data.len() * 8);
+        let p_dts = self.next_dts(anchor_pts);
+        self.frame_num = (self.frame_num + 1) % self.sps.max_frame_num();
+        self.record_recon(anchor_pts, anchor_recon.clone());
+        self.packets.push_back(Packet {
+            data: p_data,
+            pts: anchor_pts,
+            dts: p_dts,
+            is_keyframe: false,
+            qp: anchor_qp,
+        });
+
+        while let Some((b_src, b_disp_idx)) = self.lookahead.pop_front() {
+            let b_pts = b_src.pts;
+            let b_poc_lsb = (b_disp_idx * 2) % self.sps.max_pic_order_cnt_lsb();
+            let b_satd = estimate_frame_satd(&b_src, Some(&past_ref));
+            let b_qp = self.rc.choose_qp(b_satd, false);
+
+            let mut b_recon = FrameBuf::new(
+                self.config.width,
+                self.config.height,
+                self.config.color,
+                b_pts,
+            )?;
+            let (anchor_mv, anchor_poc_l0) = match self.past_anchor_mv.as_ref() {
+                Some((m, p)) => (m.as_slice(), p.as_slice()),
+                None => (&[][..], &[][..]),
+            };
+            let b_nal = crate::b_frame::encode_b_slice_cabac(
+                &b_src,
+                &past_ref,
+                past_poc,
+                &anchor_recon,
+                anchor_poc,
+                anchor_mv,
+                anchor_poc_l0,
+                &mut b_recon,
+                &self.sps,
+                &self.pps,
+                self.frame_num,
+                b_poc_lsb,
+                b_qp,
+                self.config.threads,
+            );
+
+            let b_data = self.package_nals(false, &b_nal)?;
+            self.rc.update(b_data.len() * 8);
+            let b_dts = self.next_dts(b_pts);
+            self.record_recon(b_pts, b_recon);
+            self.packets.push_back(Packet {
+                data: b_data,
+                pts: b_pts,
+                dts: b_dts,
+                is_keyframe: false,
+                qp: b_qp,
+            });
+        }
+
+        self.ref_frame = Some(anchor_recon);
+        self.ref_poc = anchor_poc;
         Ok(())
+    }
+
+    fn package_nals(&self, is_idr: bool, slice_nal: &[u8]) -> Result<Vec<u8>> {
+        let mut nals: Vec<&[u8]> = Vec::with_capacity(3);
+        if is_idr && self.config.annexb {
+            nals.push(&self.sps_nal);
+            nals.push(&self.pps_nal);
+        }
+        nals.push(slice_nal);
+        if self.config.annexb {
+            Ok(write_annexb(&nals))
+        } else {
+            write_length_prefixed(&nals, 4)
+        }
+    }
+
+    fn next_dts(&mut self, pts: i64) -> i64 {
+        let candidate = self.dts_queue.pop_front().unwrap_or(pts).min(pts);
+        let dts = if let Some(prev) = self.last_dts
+            && candidate <= prev
+        {
+            (prev + 1).min(pts)
+        } else {
+            candidate
+        };
+        self.last_dts = Some(dts);
+        dts
+    }
+
+    fn record_recon(&mut self, pts: i64, recon: FrameBuf) {
+        self.last_recon = Some(recon.clone());
+        self.recon_by_pts.insert(pts, recon);
+        while self.recon_by_pts.len() > 128 {
+            self.recon_by_pts.pop_first();
+        }
     }
 }
 
 fn estimate_frame_satd(src: &FrameBuf, prev: Option<&FrameBuf>) -> u64 {
     let mb_w = src.coded_width / 16;
     let mb_h = src.coded_height / 16;
+    let src_stride = src.y_stride();
     let mut total = 0u64;
     let flat = [128u8; 256];
     for mb_y in 0..mb_h {
         for mb_x in 0..mb_w {
-            let off = mb_y * 16 * src.y_stride() + mb_x * 16;
+            let off = mb_y * 16 * src_stride + mb_x * 16;
             let cost = if let Some(p) = prev {
-                satd_16x16(&src.y[off..], src.y_stride(), &p.y[off..], p.y_stride())
+                let p_stride = p.y_stride();
+                let p_off = mb_y * 16 * p_stride + mb_x * 16;
+                satd_16x16(&src.y[off..], src_stride, &p.y[p_off..], p_stride)
             } else {
-                satd_16x16(&src.y[off..], src.y_stride(), &flat, 16)
+                satd_16x16(&src.y[off..], src_stride, &flat, 16)
             };
             total += u64::from(cost);
         }
@@ -287,7 +520,10 @@ pub(crate) struct EncState {
     pub(crate) deblock_info: Vec<BlockDeblockInfo>,
     pub(crate) mv_l0: Vec<[i16; 2]>,
     pub(crate) ref_idx_l0: Vec<i8>,
+    pub(crate) mv_l1: Vec<[i16; 2]>,
+    pub(crate) ref_idx_l1: Vec<i8>,
     pub(crate) mb_skip: Vec<bool>,
+    pub(crate) mb_is_direct: Vec<bool>,
     pub(crate) mb_is_intra: Vec<bool>,
     pub(crate) mb_is_i_nxn: Vec<bool>,
     pub(crate) mb_transform_8x8: Vec<bool>,
@@ -295,6 +531,7 @@ pub(crate) struct EncState {
     pub(crate) intra_chroma_mode: Vec<u8>,
     pub(crate) mb_cbp: Vec<u8>,
     pub(crate) mvd_l0: Vec<[i16; 2]>,
+    pub(crate) mvd_l1: Vec<[i16; 2]>,
     pub(crate) cbf_luma_dc: Vec<bool>,
     pub(crate) cbf_luma_ac: Vec<bool>,
     pub(crate) cbf_cb_dc: Vec<bool>,
@@ -318,7 +555,10 @@ impl EncState {
             deblock_info: vec![BlockDeblockInfo::default(); b4],
             mv_l0: vec![[0, 0]; b4],
             ref_idx_l0: vec![-1; b4],
+            mv_l1: vec![[0, 0]; b4],
+            ref_idx_l1: vec![-1; b4],
             mb_skip: vec![false; total_mbs],
+            mb_is_direct: vec![false; total_mbs],
             mb_is_intra: vec![false; total_mbs],
             mb_is_i_nxn: vec![false; total_mbs],
             mb_transform_8x8: vec![false; total_mbs],
@@ -326,6 +566,7 @@ impl EncState {
             intra_chroma_mode: vec![0; total_mbs],
             mb_cbp: vec![0; total_mbs],
             mvd_l0: vec![[0, 0]; b4],
+            mvd_l1: vec![[0, 0]; b4],
             cbf_luma_dc: vec![false; total_mbs],
             cbf_luma_ac: vec![false; b4],
             cbf_cb_dc: vec![false; total_mbs],
@@ -367,33 +608,48 @@ impl EncState {
     }
 
     pub(crate) fn mvp_16x16(&self, mb_x: usize, mb_y: usize) -> [i16; 2] {
+        self.mvp_16x16_list(&self.mv_l0, &self.ref_idx_l0, mb_x, mb_y, 0)
+    }
+
+    pub(crate) fn mvp_16x16_l1(&self, mb_x: usize, mb_y: usize) -> [i16; 2] {
+        self.mvp_16x16_list(&self.mv_l1, &self.ref_idx_l1, mb_x, mb_y, 0)
+    }
+
+    pub(crate) fn neighbor_b4_abc(
+        &self,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> (Option<usize>, Option<usize>, Option<usize>) {
         let bx = mb_x * 4;
         let by = mb_y * 4;
-        let a = if bx > 0 {
-            let idx = self.b4_idx(bx - 1, by);
-            Some((self.mv_l0[idx], self.ref_idx_l0[idx]))
-        } else {
-            None
-        };
-        let b = if by > 0 {
-            let idx = self.b4_idx(bx, by - 1);
-            Some((self.mv_l0[idx], self.ref_idx_l0[idx]))
-        } else {
-            None
-        };
+        let a = (bx > 0).then(|| self.b4_idx(bx - 1, by));
+        let b = (by > 0).then(|| self.b4_idx(bx, by - 1));
         let c = if by > 0 && bx + 4 < self.mb_w * 4 {
-            let idx = self.b4_idx(bx + 4, by - 1);
-            Some((self.mv_l0[idx], self.ref_idx_l0[idx]))
+            Some(self.b4_idx(bx + 4, by - 1))
         } else if by > 0 && bx > 0 {
-            let idx = self.b4_idx(bx - 1, by - 1);
-            Some((self.mv_l0[idx], self.ref_idx_l0[idx]))
+            Some(self.b4_idx(bx - 1, by - 1))
         } else {
             None
         };
+        (a, b, c)
+    }
+
+    pub(crate) fn mvp_16x16_list(
+        &self,
+        mv_list: &[[i16; 2]],
+        ref_idx_list: &[i8],
+        mb_x: usize,
+        mb_y: usize,
+        ref_idx: i8,
+    ) -> [i16; 2] {
+        let (a_idx, b_idx, c_idx) = self.neighbor_b4_abc(mb_x, mb_y);
+        let a = a_idx.map(|idx| (mv_list[idx], ref_idx_list[idx]));
+        let b = b_idx.map(|idx| (mv_list[idx], ref_idx_list[idx]));
+        let c = c_idx.map(|idx| (mv_list[idx], ref_idx_list[idx]));
         let mut matched_mv = [0i16; 2];
         let mut match_count = 0usize;
         for n in [a, b, c].into_iter().flatten() {
-            if n.1 == 0 {
+            if n.1 == ref_idx {
                 matched_mv = n.0;
                 match_count += 1;
             }
@@ -518,8 +774,26 @@ fn encode_p_slice(
     qp: u8,
     threads: usize,
 ) -> Vec<u8> {
+    encode_p_slice_with_state(
+        src, ref_pic, recon, sps, pps, frame_num, poc_lsb, qp, threads,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_p_slice_with_state(
+    src: &FrameBuf,
+    ref_pic: &FrameBuf,
+    recon: &mut FrameBuf,
+    sps: &Sps,
+    pps: &Pps,
+    frame_num: u32,
+    poc_lsb: u32,
+    qp: u8,
+    threads: usize,
+) -> (Vec<u8>, Vec<[i16; 2]>, Vec<i8>) {
     if pps.entropy_coding_mode_flag {
-        return crate::cabac_mb::encode_p_slice_cabac(
+        return crate::cabac_mb::encode_p_slice_cabac_with_state(
             src, ref_pic, recon, sps, pps, frame_num, poc_lsb, qp, threads,
         );
     }
@@ -583,14 +857,15 @@ fn encode_p_slice(
     w.write_rbsp_trailing_bits();
     deblock_recon(recon, &state, pps, qp);
 
-    NalUnit {
+    let nal = NalUnit {
         header: NalHeader {
             nal_ref_idc: 2,
             nal_unit_type: NalUnitType::SliceNonIdr,
         },
         rbsp: w.into_bytes(),
     }
-    .to_raw_bytes()
+    .to_raw_bytes();
+    (nal, state.mv_l0, state.ref_idx_l0)
 }
 
 pub(crate) fn compute_deterministic_mvs(
