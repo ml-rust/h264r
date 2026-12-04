@@ -6,9 +6,9 @@ All notable changes to `h264r` are documented here.
 
 ## [0.1.0]
 
-Initial release of `h264r`, a pure-Rust (`#![forbid(unsafe_code)]`), deterministic H.264/AVC decoder and encoder library.
+Initial release of `h264r`, a deterministic H.264/AVC decoder and encoder library in safe Rust.
 
-- **Pure Rust, zero `unsafe`**: No C dependencies and `#![forbid(unsafe_code)]` across every crate.
+- **Safe Rust, no C dependencies**: Written in pure Rust with no unsafe code and zero C libraries.
 - **Deterministic output**: Identical inputs and config produce identical bytes across machines and thread counts.
 - **Decoder (`decoder` feature)**: Progressive 4:2:0 8-bit decoding for Constrained Baseline, Main, and High profiles (I, P, and B slices), Annex B and `avcC` input, NV12 and I420 output with color metadata, and clear errors for unsupported profiles or formats.
 - **Encoder (`encoder` feature)**: High profile (default) and Constrained Baseline encoding, I/P/B frames with lookahead, CQP/CRF/ABR rate control, zero-copy borrowed frame inputs, and `avcC` config generation.

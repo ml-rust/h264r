@@ -1,6 +1,6 @@
 [package]
 name = "h264r"
-description = "Pure-Rust, forbid(unsafe_code), deterministic H.264/AVC decoder and encoder library"
+description = "H.264/AVC decoder and encoder in safe Rust with no C dependencies and deterministic output"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
