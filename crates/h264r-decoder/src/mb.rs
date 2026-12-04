@@ -7,7 +7,7 @@ use h264r_common::deblock::{
 };
 use h264r_common::error::{Error, Result};
 use h264r_common::frame::FrameBuf;
-use h264r_common::inter::{avg_pred, mc_chroma, mc_luma};
+use h264r_common::inter::{apply_uni_weight, avg_pred, mc_chroma, mc_luma};
 use h264r_common::intra::chroma::{IntraChromaRef, predict_chroma_8x8};
 use h264r_common::intra::pred4::{Intra4x4Ref, predict_4x4};
 use h264r_common::intra::pred8::{Intra8x8Ref, predict_8x8};
@@ -269,16 +269,7 @@ pub fn decode_cavlc_slice(
                 });
             }
             for _ in 0..skip_run {
-                decode_skip_mb(
-                    mb_addr,
-                    sh.slice_type,
-                    dpb,
-                    ref_l0,
-                    ref_l1,
-                    cur_qp,
-                    frame,
-                    state,
-                )?;
+                decode_skip_mb(mb_addr, pps, sh, dpb, ref_l0, ref_l1, cur_qp, frame, state)?;
                 mb_addr += 1;
             }
             if mb_addr >= total_mbs || !r.more_rbsp_data() {
@@ -379,7 +370,8 @@ pub fn decode_cavlc_slice(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_skip_mb(
     mb_addr: usize,
-    slice_type: SliceType,
+    pps: &Pps,
+    sh: &SliceHeader,
     dpb: &Dpb,
     ref_l0: &[usize],
     ref_l1: &[usize],
@@ -387,6 +379,7 @@ pub(crate) fn decode_skip_mb(
     frame: &mut FrameBuf,
     state: &mut PictureState,
 ) -> Result<()> {
+    let slice_type = sh.slice_type;
     let mb_x = mb_addr % state.mb_w;
     let mb_y = mb_addr / state.mb_w;
     state.mb_qp[mb_addr] = qp;
@@ -431,8 +424,6 @@ pub(crate) fn decode_skip_mb(
         state.mvp_16x16(mb_x, mb_y, 0)
     };
 
-    let y_stride = frame.y_stride();
-    let c_stride = frame.c_stride();
     let px = (mb_x * 16) as i32;
     let py = (mb_y * 16) as i32;
 
@@ -530,15 +521,16 @@ pub(crate) fn decode_skip_mb(
         pred_v0 = avg_v;
     }
 
-    for r in 0..16 {
-        let off = (mb_y * 16 + r) * y_stride + mb_x * 16;
-        frame.y[off..off + 16].copy_from_slice(&pred_y0[r * 16..r * 16 + 16]);
-    }
-    for r in 0..8 {
-        let off = (mb_y * 8 + r) * c_stride + mb_x * 8;
-        frame.u[off..off + 8].copy_from_slice(&pred_u0[r * 8..r * 8 + 8]);
-        frame.v[off..off + 8].copy_from_slice(&pred_v0[r * 8..r * 8 + 8]);
-    }
+    let weighted_l0 = (slice_type == SliceType::P && pps.weighted_pred_flag).then_some((sh, 0));
+    store_p_pred_planes(
+        weighted_l0,
+        (mb_x, mb_y),
+        [0, 0, 16, 16],
+        &pred_y0,
+        &pred_u0,
+        &pred_v0,
+        frame,
+    )?;
 
     for dy in 0..4 {
         for dx in 0..4 {
@@ -1044,8 +1036,82 @@ fn decode_chroma_residual_cavlc(
     Ok(())
 }
 
+/// Apply explicit L0 weighting when enabled, or copy predicted partition samples into `frame`.
+fn store_p_pred_planes(
+    weighted_l0: Option<(&SliceHeader, u32)>,
+    mb_xy: (usize, usize),
+    rect: [usize; 4],
+    pred_y: &[u8],
+    pred_u: &[u8],
+    pred_v: &[u8],
+    frame: &mut FrameBuf,
+) -> Result<()> {
+    let (mb_x, mb_y) = mb_xy;
+    let [ox, oy, pw, ph] = rect;
+    let (cw, ch, cox, coy) = (pw / 2, ph / 2, ox / 2, oy / 2);
+    let y_stride = frame.y_stride();
+    let c_stride = frame.c_stride();
+    if let Some((sh, ref_idx)) = weighted_l0 {
+        let pwt = sh.pred_weight_table.as_ref().ok_or(Error::InvalidValue {
+            field: "pred_weight_table",
+            value: 0,
+            reason: "missing weight table for weighted P slice",
+        })?;
+        let &(wy, wu, wv) = pwt.l0.get(ref_idx as usize).ok_or(Error::InvalidValue {
+            field: "ref_idx_l0",
+            value: i64::from(ref_idx),
+            reason: "ref_idx_l0 out of range for pred_weight_table",
+        })?;
+        let y_off = (mb_y * 16 + oy) * y_stride + mb_x * 16 + ox;
+        apply_uni_weight(
+            pred_y,
+            pw,
+            pw,
+            ph,
+            pwt.luma_log2_wd,
+            wy,
+            &mut frame.y[y_off..],
+            y_stride,
+        );
+        let c_off = (mb_y * 8 + coy) * c_stride + mb_x * 8 + cox;
+        apply_uni_weight(
+            pred_u,
+            cw,
+            cw,
+            ch,
+            pwt.chroma_log2_wd,
+            wu,
+            &mut frame.u[c_off..],
+            c_stride,
+        );
+        apply_uni_weight(
+            pred_v,
+            cw,
+            cw,
+            ch,
+            pwt.chroma_log2_wd,
+            wv,
+            &mut frame.v[c_off..],
+            c_stride,
+        );
+    } else {
+        for row in 0..ph {
+            let off = (mb_y * 16 + oy + row) * y_stride + mb_x * 16 + ox;
+            frame.y[off..off + pw].copy_from_slice(&pred_y[row * pw..row * pw + pw]);
+        }
+        for row in 0..ch {
+            let off = (mb_y * 8 + coy + row) * c_stride + mb_x * 8 + cox;
+            frame.u[off..off + cw].copy_from_slice(&pred_u[row * cw..row * cw + cw]);
+            frame.v[off..off + cw].copy_from_slice(&pred_v[row * cw..row * cw + cw]);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mc_p_partition(
+    pps: &Pps,
+    sh: &SliceHeader,
     dpb: &Dpb,
     ref_l0: &[usize],
     ref_idx: u32,
@@ -1074,8 +1140,6 @@ pub(crate) fn mc_p_partition(
             reason: "partition dimensions exceed 16x16 macroblock",
         });
     }
-    let y_stride = frame.y_stride();
-    let c_stride = frame.c_stride();
     let mut py_buf = [0u8; 256];
     let py_slice = &mut py_buf[..pw * ph];
     mc_luma(
@@ -1090,10 +1154,6 @@ pub(crate) fn mc_p_partition(
         py_slice,
         pw,
     );
-    for row in 0..ph {
-        let off = (mb_y * 16 + oy + row) * y_stride + mb_x * 16 + ox;
-        frame.y[off..off + pw].copy_from_slice(&py_slice[row * pw..row * pw + pw]);
-    }
 
     let cw = pw / 2;
     let ch = ph / 2;
@@ -1127,11 +1187,17 @@ pub(crate) fn mc_p_partition(
         pv_slice,
         cw,
     );
-    for row in 0..ch {
-        let off = (mb_y * 8 + coy + row) * c_stride + mb_x * 8 + cox;
-        frame.u[off..off + cw].copy_from_slice(&pu_slice[row * cw..row * cw + cw]);
-        frame.v[off..off + cw].copy_from_slice(&pv_slice[row * cw..row * cw + cw]);
-    }
+
+    let weighted_l0 = pps.weighted_pred_flag.then_some((sh, ref_idx));
+    store_p_pred_planes(
+        weighted_l0,
+        (mb_x, mb_y),
+        [ox, oy, pw, ph],
+        py_slice,
+        pu_slice,
+        pv_slice,
+        frame,
+    )?;
 
     for dy in (oy / 4)..((oy + ph) / 4) {
         for dx in (ox / 4)..((ox + pw) / 4) {
@@ -1308,6 +1374,8 @@ fn decode_p_mb_cavlc(
             );
             let mv = [mvp[0].wrapping_add(mvd_x), mvp[1].wrapping_add(mvd_y)];
             mc_p_partition(
+                pps,
+                sh,
                 dpb,
                 ref_l0,
                 ref_indices[p],
@@ -1347,7 +1415,8 @@ fn decode_b_mb_cavlc(
     if mb_type == 0 {
         decode_skip_mb(
             mb_y * state.mb_w + mb_x,
-            SliceType::B,
+            pps,
+            sh,
             dpb,
             ref_l0,
             ref_l1,
@@ -2048,5 +2117,177 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn p_slice_weighted_pred_applies_to_p_16x16_and_p_skip() {
+        use h264r_common::inter::WeightParam;
+
+        use crate::slice::PredWeightTable;
+
+        let sps = Sps {
+            profile_idc: 77,
+            constraint_flags: 0x40,
+            level_idc: 20,
+            id: 0,
+            log2_max_frame_num_minus4: 0,
+            pic_order_cnt_type: 2,
+            log2_max_pic_order_cnt_lsb_minus4: 0,
+            delta_pic_order_always_zero_flag: false,
+            offset_for_non_ref_pic: 0,
+            offset_for_top_to_bottom_field: 0,
+            offset_for_ref_frame: Vec::new(),
+            max_num_ref_frames: 1,
+            gaps_in_frame_num_allowed: false,
+            width_in_mbs: 2,
+            height_in_mbs: 1,
+            direct_8x8_inference_flag: true,
+            crop: CropRect::default(),
+            scaling_matrix_present: false,
+            scaling_lists: ScalingLists::flat(),
+            vui: None,
+        };
+        let pps = Pps {
+            id: 0,
+            sps_id: 0,
+            entropy_coding_mode_flag: false,
+            pic_order_present_flag: false,
+            num_ref_idx_l0_default_active_minus1: 0,
+            num_ref_idx_l1_default_active_minus1: 0,
+            weighted_pred_flag: true,
+            weighted_bipred_idc: 0,
+            pic_init_qp_minus26: 0,
+            pic_init_qs_minus26: 0,
+            chroma_qp_index_offset: 0,
+            deblocking_filter_control_present_flag: false,
+            constrained_intra_pred_flag: false,
+            redundant_pic_cnt_present_flag: false,
+            transform_8x8_mode_flag: false,
+            second_chroma_qp_index_offset: 0,
+            scaling_lists: None,
+        };
+
+        let mut ref_frame = FrameBuf::new(32, 16, ColorFacts::UNSPECIFIED, 0).unwrap();
+        for r in 0..16usize {
+            for c in 0..32usize {
+                ref_frame.y[r * 32 + c] = ((r * 7 + c * 5 + 20) % 200) as u8;
+            }
+        }
+        for r in 0..8usize {
+            for c in 0..16usize {
+                ref_frame.u[r * 16 + c] = ((r * 9 + c * 6 + 40) % 180) as u8;
+                ref_frame.v[r * 16 + c] = ((r * 5 + c * 11 + 30) % 180) as u8;
+            }
+        }
+
+        let idr_sh = SliceHeader {
+            first_mb_in_slice: 0,
+            slice_type: SliceType::I,
+            pps_id: 0,
+            frame_num: 0,
+            is_idr: true,
+            idr_pic_id: 0,
+            pic_order_cnt_lsb: 0,
+            delta_pic_order_cnt_bottom: 0,
+            delta_pic_order_cnt: [0, 0],
+            direct_spatial_mv_pred_flag: false,
+            num_ref_idx_l0_active: 1,
+            num_ref_idx_l1_active: 1,
+            ref_pic_list_mod_l0: Vec::new(),
+            ref_pic_list_mod_l1: Vec::new(),
+            pred_weight_table: None,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            mmco_ops: Vec::new(),
+            cabac_init_idc: 0,
+            slice_qp_y: 26,
+            disable_deblocking_filter_idc: 1,
+            slice_alpha_c0_offset: 0,
+            slice_beta_offset: 0,
+            nal_ref_idc: 3,
+        };
+        let mut dpb = Dpb::new();
+        dpb.insert_picture(
+            &sps,
+            &idr_sh,
+            DpbPicture {
+                frame: ref_frame.clone(),
+                poc: 0,
+                frame_num: 0,
+                frame_num_wrap: 0,
+                ref_status: RefStatus::ShortTerm,
+                needed_for_output: false,
+                mv_l0: vec![[0, 0]; 32],
+                ref_idx_l0: vec![-1; 32],
+                ref_poc_l0: vec![None; 32],
+                mv_l1: vec![[0, 0]; 32],
+                ref_idx_l1: vec![-1; 32],
+                ref_poc_l1: vec![None; 32],
+            },
+        )
+        .unwrap();
+
+        let wy = WeightParam {
+            weight: 48,
+            offset: 10,
+        };
+        let wu = WeightParam {
+            weight: 20,
+            offset: -5,
+        };
+        let wv = WeightParam {
+            weight: 12,
+            offset: 7,
+        };
+        let p_sh = SliceHeader {
+            slice_type: SliceType::P,
+            frame_num: 1,
+            is_idr: false,
+            pred_weight_table: Some(PredWeightTable {
+                luma_log2_wd: 5,
+                chroma_log2_wd: 4,
+                l0: vec![(wy, wu, wv)],
+                l1: Vec::new(),
+            }),
+            ..idr_sh
+        };
+        let ref_l0 = dpb.build_ref_list_l0(&sps, &p_sh, 2);
+
+        // MB 0: P_L0_16x16 with mvd=(0,0) and cbp=0; MB 1: P_Skip.
+        let mut bw = BitWriter::new();
+        bw.write_ue(0); // mb_skip_run = 0
+        bw.write_ue(0); // mb_type = P_L0_16x16
+        bw.write_se(0); // mvd_l0_x = 0
+        bw.write_se(0); // mvd_l0_y = 0
+        bw.write_ue(0); // coded_block_pattern = 0
+        bw.write_ue(1); // mb_skip_run = 1 (MB 1 is P_Skip)
+        bw.write_rbsp_trailing_bits();
+        let bytes = bw.into_bytes();
+
+        let mut frame = FrameBuf::new(32, 16, ColorFacts::UNSPECIFIED, 1).unwrap();
+        let mut state = PictureState::new(2, 1, 26);
+        let mut r = BitReader::new(&bytes);
+        decode_cavlc_slice(
+            &mut r,
+            &sps,
+            &pps,
+            &p_sh,
+            &dpb,
+            &ref_l0,
+            &[],
+            &mut frame,
+            &mut state,
+        )
+        .unwrap();
+
+        let mut exp_y = vec![0u8; 32 * 16];
+        let mut exp_u = vec![0u8; 16 * 8];
+        let mut exp_v = vec![0u8; 16 * 8];
+        apply_uni_weight(&ref_frame.y, 32, 32, 16, 5, wy, &mut exp_y, 32);
+        apply_uni_weight(&ref_frame.u, 16, 16, 8, 4, wu, &mut exp_u, 16);
+        apply_uni_weight(&ref_frame.v, 16, 16, 8, 4, wv, &mut exp_v, 16);
+        assert_eq!(frame.y, exp_y, "weighted P luma mismatch");
+        assert_eq!(frame.u, exp_u, "weighted P Cb mismatch");
+        assert_eq!(frame.v, exp_v, "weighted P Cr mismatch");
     }
 }

@@ -91,7 +91,8 @@ pub fn decode_cabac_slice(
             if cabac.decode_decision(ctx_idx)? != 0 {
                 decode_skip_mb(
                     mb_addr,
-                    SliceType::P,
+                    ctx.pps,
+                    ctx.sh,
                     dpb,
                     ref_l0,
                     &[],
@@ -1369,6 +1370,8 @@ fn decode_p_mb_body(
                 }
             }
             mc_p_partition(
+                ctx.pps,
+                ctx.sh,
                 ctx.dpb,
                 ctx.ref_l0,
                 ref_indices[p],
