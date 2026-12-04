@@ -1,4 +1,4 @@
-//! CABAC macroblock syntax encoding for I and P slices (ITU-T H.264 Clause 7.3.5 / 9.3).
+//! CABAC macroblock syntax encoding for I, P, and B slices (ITU-T H.264 Clause 7.3.5 / 9.3).
 
 use h264r_common::bits::BitWriter;
 use h264r_common::frame::FrameBuf;
@@ -8,6 +8,7 @@ use h264r_common::tables::cabac::{LAST_8X8_CTX, SIG_8X8_CTX};
 use h264r_common::tables::scan::{BLOCK_4X4_XY, ZIGZAG_8X8, chroma_qp};
 
 use crate::cabac_write::CabacEncoder;
+use crate::cost::{lambda_motion, satd_16x16};
 use crate::encoder::{
     EncState, compute_deterministic_mvs, write_i_slice_header, write_p_slice_header,
 };
@@ -17,6 +18,130 @@ use crate::mb::{
     ChromaQuant, InterPPrep, Intra16x16Prep, deblock_recon, prepare_intra_16x16_mb, prepare_p_mb,
     recon_chroma_blocks, recon_intra_16x16_luma, recon_p_16x16_luma, recon_p_skip_mb, zigzag_scan,
 };
+use crate::me::mv_cost;
+
+/// Slice syntax table used to select CABAC `mb_type` contexts and mode biases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CabacSliceKind {
+    I,
+    P,
+    B,
+}
+
+/// Prepared intra macroblock candidates and biased SATD costs for one macroblock.
+pub(crate) struct IntraCandidates {
+    i16x16: Intra16x16Prep,
+    i4x4: Intra4x4Prep,
+    i8x8: Option<Intra8x8Prep>,
+    i16_cost: u32,
+    i4_cost: u32,
+    i8_cost: u32,
+}
+
+impl IntraCandidates {
+    /// Prepare intra candidates and apply slice-specific `mb_type` overhead biases.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare(
+        src: &FrameBuf,
+        recon: &FrameBuf,
+        state: &EncState,
+        pps: &Pps,
+        mb_x: usize,
+        mb_y: usize,
+        qp: u8,
+        qp_c: u8,
+        slice_kind: CabacSliceKind,
+    ) -> Self {
+        let i16x16 = prepare_intra_16x16_mb(src, recon, mb_x, mb_y, qp, qp_c);
+        let i4x4 = prepare_intra_4x4_mb(src, recon, state, mb_x, mb_y, qp);
+        let i8x8 = pps
+            .transform_8x8_mode_flag
+            .then(|| prepare_intra_8x8_mb(src, recon, state, mb_x, mb_y, qp));
+        // Bias intra modes in P/B slices by approximate `mb_type` header bit overhead.
+        let (i16_pen, inxn_pen) = match slice_kind {
+            CabacSliceKind::I => (0, 0),
+            CabacSliceKind::P | CabacSliceKind::B => {
+                let lambda = lambda_motion(qp);
+                (lambda.saturating_mul(6), lambda.saturating_mul(4))
+            }
+        };
+        let i16_cost = i16x16.luma_satd.saturating_add(i16_pen);
+        let i4_cost = i4x4.total_cost.saturating_add(inxn_pen);
+        let i8_cost = i8x8
+            .as_ref()
+            .map_or(u32::MAX, |p8| p8.total_cost.saturating_add(inxn_pen));
+        Self {
+            i16x16,
+            i4x4,
+            i8x8,
+            i16_cost,
+            i4_cost,
+            i8_cost,
+        }
+    }
+
+    /// Return the lowest biased cost among all prepared intra modes.
+    pub(crate) fn best_cost(&self) -> u32 {
+        self.i16_cost.min(self.i4_cost).min(self.i8_cost)
+    }
+}
+
+/// Encode and reconstruct the lowest-cost intra candidate in `cand`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_best_intra_mb_cabac(
+    cabac: &mut CabacEncoder,
+    recon: &mut FrameBuf,
+    state: &mut EncState,
+    mb_x: usize,
+    mb_y: usize,
+    qp: u8,
+    qp_c: u8,
+    pps: &Pps,
+    slice_kind: CabacSliceKind,
+    cand: &IntraCandidates,
+) {
+    if let Some(ref p8) = cand.i8x8
+        && cand.i8_cost <= cand.i4_cost
+        && cand.i8_cost < cand.i16_cost
+    {
+        encode_i8x8_mb_cabac(
+            cabac,
+            recon,
+            state,
+            mb_x,
+            mb_y,
+            qp_c,
+            slice_kind,
+            p8,
+            &cand.i16x16,
+        );
+    } else if cand.i4_cost < cand.i16_cost {
+        encode_i4x4_mb_cabac(
+            cabac,
+            recon,
+            state,
+            mb_x,
+            mb_y,
+            qp_c,
+            pps,
+            slice_kind,
+            &cand.i4x4,
+            &cand.i16x16,
+        );
+    } else {
+        encode_i16x16_mb_cabac(
+            cabac,
+            recon,
+            state,
+            mb_x,
+            mb_y,
+            qp,
+            qp_c,
+            slice_kind,
+            &cand.i16x16,
+        );
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BlockCat {
@@ -51,25 +176,29 @@ pub(crate) fn encode_i_slice_cabac(
     for mb_y in 0..mb_h {
         for mb_x in 0..mb_w {
             let mb_idx = mb_y * mb_w + mb_x;
-            let i16x16 = prepare_intra_16x16_mb(src, recon, mb_x, mb_y, qp, qp_c);
-            let i4x4 = prepare_intra_4x4_mb(src, recon, &state, mb_x, mb_y, qp);
-            let i8x8 = pps
-                .transform_8x8_mode_flag
-                .then(|| prepare_intra_8x8_mb(src, recon, &state, mb_x, mb_y, qp));
-            if let Some(ref p8) = i8x8
-                && p8.total_cost <= i4x4.total_cost
-                && p8.total_cost < i16x16.luma_satd
-            {
-                encode_i8x8_mb_cabac(&mut cabac, recon, &mut state, mb_x, mb_y, qp_c, p8, &i16x16);
-            } else if i4x4.total_cost < i16x16.luma_satd {
-                encode_i4x4_mb_cabac(
-                    &mut cabac, recon, &mut state, mb_x, mb_y, qp_c, pps, &i4x4, &i16x16,
-                );
-            } else {
-                encode_i16x16_mb_cabac(
-                    &mut cabac, recon, &mut state, mb_x, mb_y, qp, qp_c, &i16x16,
-                );
-            }
+            let cand = IntraCandidates::prepare(
+                src,
+                recon,
+                &state,
+                pps,
+                mb_x,
+                mb_y,
+                qp,
+                qp_c,
+                CabacSliceKind::I,
+            );
+            encode_best_intra_mb_cabac(
+                &mut cabac,
+                recon,
+                &mut state,
+                mb_x,
+                mb_y,
+                qp,
+                qp_c,
+                pps,
+                CabacSliceKind::I,
+                &cand,
+            );
             cabac.encode_terminate(u8::from(mb_idx + 1 == total_mbs));
         }
     }
@@ -112,19 +241,58 @@ pub(crate) fn encode_p_slice_cabac_with_state(
 
     let mut cabac = CabacEncoder::new(0, 0, qp);
     let qp_c = chroma_qp(qp, 0);
+    let lambda = lambda_motion(qp);
+    let src_stride = src.y_stride();
 
     for mb_y in 0..mb_h {
         for mb_x in 0..mb_w {
             let mb_idx = mb_y * mb_w + mb_x;
+            let src_off = mb_y * 16 * src_stride + mb_x * 16;
             let prep = prepare_p_mb(src, ref_pic, &state, mb_x, mb_y, pre_mvs[mb_idx], qp, qp_c);
-            if prep.cbp_luma == 0 && prep.chroma.4 == 0 && prep.mv == prep.skip_mv {
+            let pred_satd = satd_16x16(&src.y[src_off..], src_stride, &prep.pred_y, 16);
+            // Include MV rate and approximate P_L0_16x16 `mb_type` overhead (`3 * lambda`).
+            let p_cost = pred_satd
+                .saturating_add(mv_cost(prep.mv, prep.mvp, lambda))
+                .saturating_add(lambda.saturating_mul(3));
+            let intra = IntraCandidates::prepare(
+                src,
+                recon,
+                &state,
+                pps,
+                mb_x,
+                mb_y,
+                qp,
+                qp_c,
+                CabacSliceKind::P,
+            );
+            let best_intra_cost = intra.best_cost();
+            if prep.cbp_luma == 0
+                && prep.chroma.4 == 0
+                && prep.mv == prep.skip_mv
+                && pred_satd <= best_intra_cost
+            {
                 encode_mb_skip_flag_p(&mut cabac, &state, mb_x, mb_y, true);
                 recon_p_skip_mb(recon, &mut state, mb_x, mb_y, &prep);
             } else {
                 encode_mb_skip_flag_p(&mut cabac, &state, mb_x, mb_y, false);
-                encode_p16x16_mb_cabac(
-                    &mut cabac, recon, &mut state, mb_x, mb_y, qp, qp_c, pps, &prep,
-                );
+                if best_intra_cost < p_cost {
+                    encode_best_intra_mb_cabac(
+                        &mut cabac,
+                        recon,
+                        &mut state,
+                        mb_x,
+                        mb_y,
+                        qp,
+                        qp_c,
+                        pps,
+                        CabacSliceKind::P,
+                        &intra,
+                    );
+                } else {
+                    encode_p16x16_mb_cabac(
+                        &mut cabac, recon, &mut state, mb_x, mb_y, qp, qp_c, pps, &prep,
+                    );
+                }
             }
             cabac.encode_terminate(u8::from(mb_idx + 1 == total_mbs));
         }
@@ -207,6 +375,90 @@ fn encode_i_mb_type_prefix(
     cabac.encode_decision(3 + ctx_a + ctx_b, bin);
 }
 
+/// Emit the B-slice intra `mb_type` prefix (`111101`, ITU-T H.264 Table 9-37, `mb_type >= 23`).
+fn encode_b_intra_prefix_cabac(
+    cabac: &mut CabacEncoder,
+    state: &EncState,
+    mb_x: usize,
+    mb_y: usize,
+    mb_addr: usize,
+) {
+    let ca =
+        usize::from(mb_x > 0 && !state.mb_skip[mb_addr - 1] && !state.mb_is_direct[mb_addr - 1]);
+    let cb = usize::from(
+        mb_y > 0
+            && !state.mb_skip[mb_addr - state.mb_w]
+            && !state.mb_is_direct[mb_addr - state.mb_w],
+    );
+    cabac.encode_decision(27 + ca + cb, 1);
+    cabac.encode_decision(30, 1);
+    cabac.encode_decision(31, 1);
+    cabac.encode_decision(32, 1);
+    cabac.encode_decision(32, 0);
+    cabac.encode_decision(32, 1);
+}
+
+/// Emit `I_NxN` `mb_type` prefix for I, P (`mb_type = 5`), or B (`mb_type = 23`) slices.
+fn encode_i_nxn_mb_type_cabac(
+    cabac: &mut CabacEncoder,
+    state: &EncState,
+    mb_x: usize,
+    mb_y: usize,
+    mb_addr: usize,
+    slice_kind: CabacSliceKind,
+) {
+    match slice_kind {
+        CabacSliceKind::I => encode_i_mb_type_prefix(cabac, state, mb_x, mb_y, mb_addr, 0),
+        CabacSliceKind::P => {
+            cabac.encode_decision(14, 1);
+            cabac.encode_decision(17, 0);
+        }
+        CabacSliceKind::B => {
+            encode_b_intra_prefix_cabac(cabac, state, mb_x, mb_y, mb_addr);
+            cabac.encode_decision(32, 0);
+        }
+    }
+}
+
+/// Emit `Intra_16x16` `mb_type` and coded/pred-mode suffixes (Table 9-34 / Table 9-37).
+#[allow(clippy::too_many_arguments)]
+fn encode_i16x16_mb_type_cabac(
+    cabac: &mut CabacEncoder,
+    state: &EncState,
+    mb_x: usize,
+    mb_y: usize,
+    mb_addr: usize,
+    slice_kind: CabacSliceKind,
+    has_luma_ac: bool,
+    cbp_chroma: u8,
+    pred_mode: u8,
+) {
+    let (luma_c, c0, c1, pm1, pm0) = match slice_kind {
+        CabacSliceKind::I => {
+            encode_i_mb_type_prefix(cabac, state, mb_x, mb_y, mb_addr, 1);
+            (6usize, 7usize, 8usize, 9usize, 10usize)
+        }
+        CabacSliceKind::P => {
+            cabac.encode_decision(14, 1);
+            cabac.encode_decision(17, 1);
+            (18, 19, 19, 20, 20)
+        }
+        CabacSliceKind::B => {
+            encode_b_intra_prefix_cabac(cabac, state, mb_x, mb_y, mb_addr);
+            cabac.encode_decision(32, 1);
+            (33, 34, 34, 35, 35)
+        }
+    };
+    cabac.encode_terminate(0);
+    cabac.encode_decision(luma_c, u8::from(has_luma_ac));
+    cabac.encode_decision(c0, u8::from(cbp_chroma > 0));
+    if cbp_chroma > 0 {
+        cabac.encode_decision(c1, u8::from(cbp_chroma == 2));
+    }
+    cabac.encode_decision(pm1, (pred_mode >> 1) & 1);
+    cabac.encode_decision(pm0, pred_mode & 1);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_i8x8_mb_cabac(
     cabac: &mut CabacEncoder,
@@ -215,6 +467,7 @@ fn encode_i8x8_mb_cabac(
     mb_x: usize,
     mb_y: usize,
     qp_c: u8,
+    slice_kind: CabacSliceKind,
     i8x8: &Intra8x8Prep,
     i16x16: &Intra16x16Prep,
 ) {
@@ -225,10 +478,10 @@ fn encode_i8x8_mb_cabac(
     state.mb_is_intra[mb_addr] = true;
     state.mb_is_i_nxn[mb_addr] = true;
     state.mb_skip[mb_addr] = false;
+    state.mb_is_direct[mb_addr] = false;
     state.cbf_luma_dc[mb_addr] = false;
 
-    // `mb_type = 0` (`Intra_8x8` in I slice, ctxIdxOffset = 3).
-    encode_i_mb_type_prefix(cabac, state, mb_x, mb_y, mb_addr, 0);
+    encode_i_nxn_mb_type_cabac(cabac, state, mb_x, mb_y, mb_addr, slice_kind);
     encode_use_8x8_cabac(cabac, state, mb_x, mb_y, true);
 
     for blk8 in 0..4usize {
@@ -277,6 +530,7 @@ fn encode_i4x4_mb_cabac(
     mb_y: usize,
     qp_c: u8,
     pps: &Pps,
+    slice_kind: CabacSliceKind,
     i4x4: &Intra4x4Prep,
     i16x16: &Intra16x16Prep,
 ) {
@@ -287,10 +541,10 @@ fn encode_i4x4_mb_cabac(
     state.mb_is_intra[mb_addr] = true;
     state.mb_is_i_nxn[mb_addr] = true;
     state.mb_skip[mb_addr] = false;
+    state.mb_is_direct[mb_addr] = false;
     state.cbf_luma_dc[mb_addr] = false;
 
-    // `mb_type = 0` (`Intra_4x4` in I slice, ctxIdxOffset = 3).
-    encode_i_mb_type_prefix(cabac, state, mb_x, mb_y, mb_addr, 0);
+    encode_i_nxn_mb_type_cabac(cabac, state, mb_x, mb_y, mb_addr, slice_kind);
     if pps.transform_8x8_mode_flag {
         encode_use_8x8_cabac(cabac, state, mb_x, mb_y, false);
     }
@@ -334,6 +588,7 @@ fn encode_i16x16_mb_cabac(
     mb_y: usize,
     qp: u8,
     qp_c: u8,
+    slice_kind: CabacSliceKind,
     prep: &Intra16x16Prep,
 ) {
     let mb_addr = mb_y * state.mb_w + mb_x;
@@ -344,19 +599,20 @@ fn encode_i16x16_mb_cabac(
     state.mb_is_i_nxn[mb_addr] = false;
     state.mb_transform_8x8[mb_addr] = false;
     state.mb_skip[mb_addr] = false;
+    state.mb_is_direct[mb_addr] = false;
     state.mb_cbp[mb_addr] = (cbp_chroma << 4) | cbp_luma;
 
-    // `mb_type` for `Intra_16x16` in I slice (ctxIdxOffset = 3).
-    encode_i_mb_type_prefix(cabac, state, mb_x, mb_y, mb_addr, 1);
-    cabac.encode_terminate(0);
-    cabac.encode_decision(6, u8::from(prep.has_luma_ac));
-    cabac.encode_decision(7, u8::from(cbp_chroma > 0));
-    if cbp_chroma > 0 {
-        cabac.encode_decision(8, u8::from(cbp_chroma == 2));
-    }
-    let pm = prep.pred_mode as u8;
-    cabac.encode_decision(9, (pm >> 1) & 1);
-    cabac.encode_decision(10, pm & 1);
+    encode_i16x16_mb_type_cabac(
+        cabac,
+        state,
+        mb_x,
+        mb_y,
+        mb_addr,
+        slice_kind,
+        prep.has_luma_ac,
+        cbp_chroma,
+        prep.pred_mode as u8,
+    );
 
     // `intra_chroma_pred_mode`.
     encode_intra_chroma_pred_mode_cabac(cabac, state, mb_x, mb_y, prep.chroma_mode as u8);

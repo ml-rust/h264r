@@ -560,3 +560,138 @@ fn odd_dimensions_rejected_and_2x2_roundtrip() {
     assert_eq!(out.height, 2);
     assert_eq!(out.to_i420_bytes(), recon.to_i420_bytes());
 }
+
+fn make_scene_cut_frame(w: usize, h: usize, frame_idx: u8) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let cw = w / 2;
+    let ch = h / 2;
+    let mut y = vec![0u8; w * h];
+    let mut u = vec![128u8; cw * ch];
+    let mut v = vec![128u8; cw * ch];
+
+    if frame_idx < 2 {
+        // Scene A: dark smooth gradient.
+        for r in 0..h {
+            for c in 0..w {
+                y[r * w + c] = (16 + (r + c + usize::from(frame_idx) * 2) % 32) as u8;
+            }
+        }
+        for r in 0..ch {
+            for c in 0..cw {
+                u[r * cw + c] = (116 + (r + c) % 12) as u8;
+                v[r * cw + c] = (132 + (r + c) % 12) as u8;
+            }
+        }
+    } else if frame_idx < 4 {
+        // Scene B: abrupt cut to bright high-contrast checkerboard.
+        let shift = usize::from(frame_idx - 2);
+        for r in 0..h {
+            for c in 0..w {
+                let tile = ((r / 8) + (c / 8) + shift) & 1;
+                y[r * w + c] = if tile == 0 { 235 } else { 40 };
+            }
+        }
+        for r in 0..ch {
+            for c in 0..cw {
+                let tile = ((r / 4) + (c / 4) + shift) & 1;
+                u[r * cw + c] = if tile == 0 { 200 } else { 64 };
+                v[r * cw + c] = if tile == 0 { 64 } else { 200 };
+            }
+        }
+    } else {
+        // Scene C: abrupt cut to bright high-contrast vertical bars.
+        for r in 0..h {
+            for c in 0..w {
+                let bar = (c / 4 + usize::from(frame_idx)) & 1;
+                y[r * w + c] = if bar == 0 { 228 } else { 24 };
+            }
+        }
+        for r in 0..ch {
+            for c in 0..cw {
+                let bar = (c / 2 + usize::from(frame_idx)) & 1;
+                u[r * cw + c] = if bar == 0 { 72 } else { 192 };
+                v[r * cw + c] = if bar == 0 { 196 } else { 68 };
+            }
+        }
+    }
+    (y, u, v)
+}
+
+#[test]
+fn scene_cut_intra_fallback_roundtrip_and_determinism() {
+    let w = 64usize;
+    let h = 48usize;
+    let cw = w / 2;
+    let frame_count = 6u8;
+
+    for (profile, b_frames) in [
+        (Profile::ConstrainedBaseline, 0u8),
+        (Profile::High, 0u8),
+        (Profile::High, 2u8),
+    ] {
+        let run_encode = |threads: usize| -> (Vec<_>, Vec<_>) {
+            let mut cfg = Config::new(w as u32, h as u32);
+            cfg.profile = profile;
+            cfg.b_frames = b_frames;
+            cfg.num_refs = if b_frames > 0 { 2 } else { 1 };
+            cfg.gop_length = 12;
+            cfg.rate_control = RateControl::Cqp(24);
+            cfg.threads = threads;
+
+            let mut enc = Encoder::new(cfg).unwrap();
+            for f in 0..frame_count {
+                let (y, u, v) = make_scene_cut_frame(w, h, f);
+                let view = FrameView::I420 {
+                    width: w as u32,
+                    height: h as u32,
+                    y: &y,
+                    y_stride: w,
+                    u: &u,
+                    u_stride: cw,
+                    v: &v,
+                    v_stride: cw,
+                };
+                enc.send(view, i64::from(f)).unwrap();
+            }
+            enc.flush().unwrap();
+
+            let mut pkts = Vec::new();
+            while let Some(pkt) = enc.receive() {
+                pkts.push(pkt);
+            }
+            let recons = enc
+                .last_reconstructed_frames()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            (pkts, recons)
+        };
+
+        let (pkts1, recons1) = run_encode(1);
+        let (pkts4, _) = run_encode(4);
+        assert_eq!(
+            pkts1, pkts4,
+            "scene-cut output must be deterministic across thread counts for {profile:?} b_frames={b_frames}"
+        );
+        assert_eq!(pkts1.len(), usize::from(frame_count));
+        assert_eq!(recons1.len(), usize::from(frame_count));
+
+        let mut dec = Decoder::new();
+        for pkt in &pkts1 {
+            dec.send(&pkt.data).unwrap();
+        }
+        dec.flush();
+
+        let mut decoded = Vec::new();
+        while let Some(frame) = dec.receive() {
+            decoded.push(frame);
+        }
+        assert_eq!(decoded.len(), usize::from(frame_count));
+        for (idx, (dec_f, enc_r)) in decoded.iter().zip(recons1.iter()).enumerate() {
+            assert_eq!(
+                dec_f.to_i420_bytes(),
+                enc_r.to_i420_bytes(),
+                "scene-cut roundtrip mismatch at display frame {idx} profile={profile:?} b_frames={b_frames}"
+            );
+        }
+    }
+}

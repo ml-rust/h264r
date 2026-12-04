@@ -279,6 +279,11 @@ pub(crate) fn recon_p_16x16_luma(
     prep: &InterPPrep,
     tc_luma: &[u8; 16],
 ) {
+    let mb_addr = mb_y * state.mb_w + mb_x;
+    state.mb_is_intra[mb_addr] = false;
+    state.mb_is_i_nxn[mb_addr] = false;
+    state.mb_skip[mb_addr] = false;
+    state.mb_transform_8x8[mb_addr] = false;
     let y_stride = recon.y_stride();
     copy_mb_planes(recon, mb_x, mb_y, &prep.pred_y, &prep.pred_u, &prep.pred_v);
     for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
@@ -431,6 +436,8 @@ pub(crate) fn recon_intra_16x16_luma(
     prep: &Intra16x16Prep,
     tc_ac: &[u8; 16],
 ) {
+    let mb_addr = mb_y * state.mb_w + mb_x;
+    state.mb_is_direct[mb_addr] = false;
     let y_stride = recon.y_stride();
     let px = mb_x * 16;
     let py = mb_y * 16;
@@ -453,8 +460,7 @@ pub(crate) fn recon_intra_16x16_luma(
             ref_poc: [None, None],
             mv: [[0, 0], [0, 0]],
         };
-        state.ref_idx_l0[idx] = -1;
-        state.mv_l0[idx] = [0, 0];
+        state.clear_block_motion(idx);
 
         let mut dq = dequant_4x4(&prep.ac_q[blk_idx], qp, &FLAT_SCALING_4X4);
         dq[0] = dc_dq[dc_pos];

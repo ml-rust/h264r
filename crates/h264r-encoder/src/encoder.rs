@@ -15,14 +15,14 @@ use h264r_common::tables::cavlc::CBP_INTER_420;
 use h264r_common::tables::scan::chroma_qp;
 
 use crate::config::{EncoderConfig, Packet};
-use crate::cost::satd_16x16;
+use crate::cost::{lambda_motion, satd_16x16};
 use crate::intra4x4::prepare_intra_4x4_mb;
 use crate::mb::{
     deblock_recon, encode_intra_4x4_mb, encode_intra_16x16_mb, encode_luma_4x4_blocks_cavlc,
     prepare_intra_16x16_mb, prepare_p_mb, recon_p_16x16_luma, recon_p_skip_mb,
     write_and_recon_chroma,
 };
-use crate::me::search_16x16;
+use crate::me::{mv_cost, search_16x16};
 use crate::rate_control::RateController;
 
 type AnchorMotion = (Vec<[i16; 2]>, Vec<Option<i32>>);
@@ -587,6 +587,16 @@ impl EncState {
         by * (self.mb_w * 2) + bx
     }
 
+    #[inline]
+    pub(crate) fn clear_block_motion(&mut self, idx: usize) {
+        self.ref_idx_l0[idx] = -1;
+        self.mv_l0[idx] = [0, 0];
+        self.mvd_l0[idx] = [0, 0];
+        self.ref_idx_l1[idx] = -1;
+        self.mv_l1[idx] = [0, 0];
+        self.mvd_l1[idx] = [0, 0];
+    }
+
     fn neighbor_nc(arr: &[u8], stride: usize, bx: usize, by: usize) -> i8 {
         let left = (bx > 0).then(|| arr[by * stride + bx - 1]);
         let top = (by > 0).then(|| arr[(by - 1) * stride + bx]);
@@ -810,22 +820,53 @@ fn encode_p_slice_with_state(
 
     let mut skip_run = 0u32;
     let qp_c = chroma_qp(qp, 0);
+    let lambda = lambda_motion(qp);
+    let src_stride = src.y_stride();
 
     for mb_y in 0..mb_h {
         for mb_x in 0..mb_w {
             let mb_idx = mb_y * mb_w + mb_x;
+            let src_off = mb_y * 16 * src_stride + mb_x * 16;
             let prep = prepare_p_mb(src, ref_pic, &state, mb_x, mb_y, pre_mvs[mb_idx], qp, qp_c);
+            let pred_satd = satd_16x16(&src.y[src_off..], src_stride, &prep.pred_y, 16);
+            // Bias mode SATDs by approximate `mb_type` / header bit overhead in P slices.
+            let p_cost = pred_satd
+                .saturating_add(mv_cost(prep.mv, prep.mvp, lambda))
+                .saturating_add(lambda.saturating_mul(3));
+            let i16x16 = prepare_intra_16x16_mb(src, recon, mb_x, mb_y, qp, qp_c);
+            let i4x4 = prepare_intra_4x4_mb(src, recon, &state, mb_x, mb_y, qp);
+            let i16_cost = i16x16.luma_satd.saturating_add(lambda.saturating_mul(6));
+            let i4_cost = i4x4.total_cost.saturating_add(lambda.saturating_mul(4));
+            let best_intra_cost = i16_cost.min(i4_cost);
 
-            // Check P_Skip eligibility: zero residual and MV equals P_Skip MV.
-            if prep.cbp_luma == 0 && prep.chroma.4 == 0 && prep.mv == prep.skip_mv {
+            // Check P_Skip eligibility: zero residual, MV equals P_Skip MV, and cheaper than intra.
+            if prep.cbp_luma == 0
+                && prep.chroma.4 == 0
+                && prep.mv == prep.skip_mv
+                && pred_satd <= best_intra_cost
+            {
                 skip_run += 1;
                 recon_p_skip_mb(recon, &mut state, mb_x, mb_y, &prep);
                 continue;
             }
 
-            // Emit accumulated skip_run, then P_L0_16x16 (mb_type = 0).
+            // Emit accumulated skip_run, then either Intra fallback (offset +5) or P_L0_16x16.
             w.write_ue(skip_run);
             skip_run = 0;
+
+            if best_intra_cost < p_cost {
+                if i4_cost < i16_cost {
+                    encode_intra_4x4_mb(
+                        &mut w, recon, &mut state, mb_x, mb_y, qp_c, &i4x4, &i16x16, 5,
+                    );
+                } else {
+                    encode_intra_16x16_mb(
+                        &mut w, recon, &mut state, mb_x, mb_y, qp, qp_c, &i16x16, 5,
+                    );
+                }
+                continue;
+            }
+
             w.write_ue(0); // P_L0_16x16
             w.write_se(i32::from(prep.mv[0].wrapping_sub(prep.mvp[0])));
             w.write_se(i32::from(prep.mv[1].wrapping_sub(prep.mvp[1])));

@@ -11,8 +11,8 @@ use h264r_common::transform::dct4::{add_residual_4x4, inverse_4x4};
 use h264r_common::transform::quant::dequant_4x4;
 
 use crate::cabac_mb::{
-    encode_and_recon_chroma_cabac, encode_cbp_cabac, encode_luma_4x4_blocks_cabac,
-    encode_mvd_comp_cabac, encode_use_8x8_cabac,
+    CabacSliceKind, IntraCandidates, encode_and_recon_chroma_cabac, encode_best_intra_mb_cabac,
+    encode_cbp_cabac, encode_luma_4x4_blocks_cabac, encode_mvd_comp_cabac, encode_use_8x8_cabac,
 };
 use crate::cabac_write::CabacEncoder;
 use crate::cost::{lambda_motion, satd_16x16};
@@ -158,7 +158,20 @@ pub(crate) fn encode_b_slice_cabac(
                     (BPredMode::L0, cost_l0, py0, pu0, pv0)
                 };
 
-            if skip_eligible && dir_satd <= best_cost {
+            let intra = IntraCandidates::prepare(
+                src,
+                recon,
+                &state,
+                pps,
+                mb_x,
+                mb_y,
+                qp,
+                qp_c,
+                CabacSliceKind::B,
+            );
+            let best_intra_cost = intra.best_cost();
+
+            if skip_eligible && dir_satd <= best_cost.min(best_intra_cost) {
                 encode_mb_skip_flag_b(&mut cabac, &state, mb_x, mb_y, true);
                 recon_b_skip_mb(
                     recon, &mut state, mb_x, mb_y, poc_l0, poc_l1, &dir_blks, &dir_y, &dir_u,
@@ -166,10 +179,25 @@ pub(crate) fn encode_b_slice_cabac(
                 );
             } else {
                 encode_mb_skip_flag_b(&mut cabac, &state, mb_x, mb_y, false);
-                encode_b_16x16_mb_cabac(
-                    &mut cabac, recon, &mut state, mb_x, mb_y, qp, qp_c, pps, best_mode, mv0, mvp0,
-                    poc_l0, mv1, mvp1, poc_l1, &best_y, &best_u, &best_v, src,
-                );
+                if best_intra_cost < best_cost {
+                    encode_best_intra_mb_cabac(
+                        &mut cabac,
+                        recon,
+                        &mut state,
+                        mb_x,
+                        mb_y,
+                        qp,
+                        qp_c,
+                        pps,
+                        CabacSliceKind::B,
+                        &intra,
+                    );
+                } else {
+                    encode_b_16x16_mb_cabac(
+                        &mut cabac, recon, &mut state, mb_x, mb_y, qp, qp_c, pps, best_mode, mv0,
+                        mvp0, poc_l0, mv1, mvp1, poc_l1, &best_y, &best_u, &best_v, src,
+                    );
+                }
             }
             cabac.encode_terminate(u8::from(mb_idx + 1 == total_mbs));
         }

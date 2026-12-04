@@ -228,6 +228,7 @@ pub(crate) fn recon_intra_4x4_mb(
     state.mb_is_i_nxn[mb_addr] = true;
     state.mb_transform_8x8[mb_addr] = false;
     state.mb_skip[mb_addr] = false;
+    state.mb_is_direct[mb_addr] = false;
     state.mb_cbp[mb_addr] = (cbp_chroma << 4) | i4x4.cbp_luma;
     state.intra_chroma_mode[mb_addr] = chroma_mode as u8;
     state.cbf_luma_dc[mb_addr] = false;
@@ -240,9 +241,7 @@ pub(crate) fn recon_intra_4x4_mb(
         state.intra_4x4_mode[idx] = i4x4.modes[blk_idx];
         state.nz_luma[idx] = tc;
         state.cbf_luma_ac[idx] = tc > 0;
-        state.ref_idx_l0[idx] = -1;
-        state.mv_l0[idx] = [0, 0];
-        state.mvd_l0[idx] = [0, 0];
+        state.clear_block_motion(idx);
         state.deblock_info[idx] = BlockDeblockInfo {
             is_intra: true,
             has_nz_coeff: tc > 0,
