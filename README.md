@@ -10,6 +10,26 @@ Pure-Rust, `#![forbid(unsafe_code)]`, deterministic H.264/AVC (ITU-T H.264) deco
 - **Scoped and hardened**: progressive 4:2:0 at 8 bits for Constrained Baseline, Main, and High. Unsupported profiles, interlaced/MBAFF, 4:2:2/4:4:4, 10-bit, FMO, and data partitioning return typed named errors.
 - **Optional safe SIMD**: scalar code is the default and defines reference output. Optional SIMD sits behind the `simd` feature.
 
+## Features
+
+`h264r` has `default = []`. Callers opt in to `decoder`, `encoder`, or both:
+
+```toml
+# Decoder only
+h264r = { version = "0.1", features = ["decoder"] }
+
+# Encoder only
+h264r = { version = "0.1", features = ["encoder"] }
+
+# Decoder and encoder
+h264r = { version = "0.1", features = ["decoder", "encoder"] }
+```
+
+Optional acceleration features:
+
+- `simd`: safe `fearless_simd` kernels matching scalar output bit for bit.
+- `threading`: deterministic multi-threaded row/wavefront execution.
+
 ## Workspace Crates
 
 | Crate | Role |

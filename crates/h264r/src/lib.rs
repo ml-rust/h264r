@@ -1,6 +1,19 @@
 //! Pure-Rust, `#![forbid(unsafe_code)]`, deterministic H.264/AVC library.
 //!
-//! Enable `decoder` and/or `encoder` features to build only what you need.
+//! # Features
+//!
+//! No features are enabled by default (`default = []`). Opt in to what you need:
+//!
+//! ```toml
+//! h264r = { version = "0.1", features = ["decoder"] }
+//! h264r = { version = "0.1", features = ["encoder"] }
+//! h264r = { version = "0.1", features = ["decoder", "encoder"] }
+//! ```
+//!
+//! Optional features:
+//!
+//! - `simd`: safe `fearless_simd` kernels matching scalar output bit for bit.
+//! - `threading`: deterministic multi-threaded execution.
 //!
 //! # Patents
 //!
