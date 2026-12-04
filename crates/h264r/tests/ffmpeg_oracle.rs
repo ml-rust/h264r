@@ -70,6 +70,7 @@ fn decode_with_ffmpeg(bitstream: &[u8]) -> Result<Vec<u8>, String> {
             "-hide_banner",
             "-loglevel",
             "error",
+            "-xerror",
             "-f",
             "h264",
             "-i",
