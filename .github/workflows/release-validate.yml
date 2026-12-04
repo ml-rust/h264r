@@ -1,0 +1,72 @@
+name: Release Validate
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref or tag to validate (e.g. refs/tags/v0.1.0 or v0.1.0)"
+        required: true
+        type: string
+    outputs:
+      version:
+        description: "Parsed semver version without leading v"
+        value: ${{ jobs.validate.outputs.version }}
+      is_full_release:
+        description: "true for vX.Y.Z, false for pre-release tags"
+        value: ${{ jobs.validate.outputs.is_full_release }}
+      base_version:
+        description: "Base X.Y.Z version"
+        value: ${{ jobs.validate.outputs.base_version }}
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate release tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      is_full_release: ${{ steps.check.outputs.is_full_release }}
+      base_version: ${{ steps.check.outputs.base_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - name: Validate tag, crate version, and changelog
+        id: check
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+
+          TAG="${INPUT_REF#refs/tags/}"
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[a-z0-9-]+\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid release tag '$TAG'. Expected vX.Y.Z or vX.Y.Z-label.N."
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          BASE="${BASH_REMATCH[1]}"
+          PRERELEASE="${BASH_REMATCH[2]}"
+          if [[ -z "$PRERELEASE" ]]; then
+            IS_FULL="true"
+          else
+            IS_FULL="false"
+          fi
+
+          CRATE_VERSION=$(cargo metadata --no-deps --format-version=1 | jq -r '.packages[] | select(.name == "h264r") | .version')
+          if [[ "$CRATE_VERSION" != "$BASE" && "$CRATE_VERSION" != "$VERSION" ]]; then
+            echo "::error::Tag version '$VERSION' (base '$BASE') does not match h264r crate version '$CRATE_VERSION'."
+            exit 1
+          fi
+
+          bash scripts/ci/changelog_section.sh "$BASE" > /dev/null
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_full_release=$IS_FULL" >> "$GITHUB_OUTPUT"
+          echo "base_version=$BASE" >> "$GITHUB_OUTPUT"

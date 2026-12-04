@@ -1,0 +1,41 @@
+name: Release Prepare
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Tag
+    uses: ./.github/workflows/release-validate.yml
+    with:
+      ref: ${{ github.ref }}
+
+  test:
+    name: Test Suite
+    needs: validate
+    uses: ./.github/workflows/test.yml
+
+  summary:
+    name: Release Summary
+    needs: [validate, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write job summary
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          {
+            echo "## Release v${VERSION} ready"
+            echo ""
+            echo "Validation and test suite passed. Trigger the release workflow:"
+            echo ""
+            echo '```bash'
+            echo "gh workflow run release.yml -R ${REPO} -f tag=v${VERSION}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

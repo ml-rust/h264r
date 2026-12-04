@@ -35,7 +35,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
       - name: Shellcheck scripts
-        run: shellcheck scripts/ci/*.sh
+        run: shellcheck scripts/ci/*.sh scripts/bench/*.sh scripts/conformance/*.sh
 
   clippy:
     name: Clippy
@@ -54,6 +54,9 @@ jobs:
 
       - name: Run clippy matrix
         run: bash scripts/ci/clippy.sh
+
+      - name: Check fuzz targets
+        run: cargo check --manifest-path fuzz/Cargo.toml
 
   test:
     name: Test (${{ matrix.name }})
@@ -78,6 +81,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: test-${{ matrix.name }}
+
+      - name: Install ffmpeg for oracle tests
+        if: matrix.name == 'all features'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Run unit and integration tests
         env:
