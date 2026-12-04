@@ -104,7 +104,7 @@ impl CabacEncoder {
         }
     }
 
-    /// Encode signed UEG0 (`k = 0`, `uCoff = 9`, e.g. `mvd_l0`) per Clause 9.3.2.3.
+    /// Encode signed UEG3 (`k = 3`, `uCoff = 9`, e.g. `mvd_l0`/`mvd_l1`) per Clause 9.3.2.3.
     pub fn encode_ueg0(&mut self, val: i32, ctx_base: usize, ctx_inc0: usize) {
         let mag = val.unsigned_abs();
         let prefix = mag.min(9);
@@ -122,12 +122,12 @@ impl CabacEncoder {
             return;
         }
         if mag >= 9 {
-            self.encode_eg_bypass(mag - 9, 0);
+            self.encode_eg_bypass(mag - 9, 3);
         }
         self.encode_bypass(u8::from(val < 0));
     }
 
-    /// Encode unsigned UEG3 (`k = 3`, `uCoff = 14`, e.g. `coeff_abs_level_minus1`, Clause 9.3.2.3).
+    /// Encode unsigned UEG0 (`k = 0`, `uCoff = 14`, e.g. `coeff_abs_level_minus1`, Clause 9.3.2.3).
     pub fn encode_ueg3(&mut self, val: u32, ctx_bin0: usize, ctx_bin_gt0: usize) {
         let prefix = val.min(14);
         self.encode_tu(
@@ -136,7 +136,7 @@ impl CabacEncoder {
             |bin| if bin == 0 { ctx_bin0 } else { ctx_bin_gt0 },
         );
         if val >= 14 {
-            self.encode_eg_bypass(val - 14, 3);
+            self.encode_eg_bypass(val - 14, 0);
         }
     }
 

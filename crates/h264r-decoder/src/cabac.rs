@@ -176,7 +176,7 @@ impl<'a> CabacDecoder<'a> {
         })
     }
 
-    /// Decode signed UEG0 (`k = 0`, `uCoff = 9`, e.g. `mvd_l0`) per Clause 9.3.2.3.
+    /// Decode signed UEG3 (`k = 3`, `uCoff = 9`, e.g. `mvd_l0`/`mvd_l1`) per Clause 9.3.2.3.
     pub fn decode_ueg0(&mut self, ctx_base: usize, ctx_inc0: usize) -> Result<i32> {
         let prefix = self.decode_tu(9, |bin| {
             ctx_base
@@ -192,7 +192,7 @@ impl<'a> CabacDecoder<'a> {
             return Ok(0);
         }
         let mag = if prefix == 9 {
-            self.decode_eg_bypass(prefix, 0, "ueg0")?
+            self.decode_eg_bypass(prefix, 3, "mvd")?
         } else {
             prefix
         };
@@ -203,18 +203,18 @@ impl<'a> CabacDecoder<'a> {
             i64::from(mag)
         };
         i32::try_from(signed).map_err(|_| Error::InvalidSyntax {
-            field: "ueg0",
+            field: "mvd",
             reason: "value out of i32 range",
         })
     }
 
-    /// Decode unsigned UEG3 (`k = 3`, `uCoff = 14`, e.g. `coeff_abs_level_minus1`, Clause 9.3.2.3).
+    /// Decode unsigned UEG0 (`k = 0`, `uCoff = 14`, e.g. `coeff_abs_level_minus1`, Clause 9.3.2.3).
     pub fn decode_ueg3(&mut self, ctx_bin0: usize, ctx_bin_gt0: usize) -> Result<u32> {
         let prefix = self.decode_tu(14, |bin| if bin == 0 { ctx_bin0 } else { ctx_bin_gt0 })?;
         if prefix < 14 {
             return Ok(prefix);
         }
-        self.decode_eg_bypass(14, 3, "ueg3")
+        self.decode_eg_bypass(14, 0, "coeff_abs_level_minus1")
     }
 
     /// Decode an unsigned `bits`-bit FL syntax element (`ctx_idx`, LSB first, Clause 9.3.2.4).
