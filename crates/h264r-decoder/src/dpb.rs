@@ -310,6 +310,7 @@ impl Dpb {
                 RefStatus::ShortTerm
             };
         } else if sh.nal_ref_idc != 0 {
+            self.update_frame_num_wrap(sps, sh.frame_num);
             if !sh.mmco_ops.is_empty() {
                 self.apply_mmco(sps, sh, &mut pic)?;
             } else {
@@ -499,13 +500,18 @@ impl Dpb {
                     }
                 }
                 MmcoOp::ResetAll => {
+                    while self.bump_one() {}
                     for p in &mut self.pics {
                         p.ref_status = RefStatus::Unused;
                     }
                     self.max_long_term_frame_idx = None;
                     cur.poc = 0;
+                    cur.frame_num = 0;
+                    cur.frame_num_wrap = 0;
                     self.prev_poc_msb = 0;
                     self.prev_poc_lsb = 0;
+                    self.prev_frame_num = 0;
+                    self.prev_frame_num_offset = 0;
                 }
                 MmcoOp::MarkCurrentLongTerm {
                     long_term_frame_idx,
@@ -534,5 +540,175 @@ impl Dpb {
             cur.ref_status = RefStatus::ShortTerm;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use h264r_common::frame::ColorFacts;
+    use h264r_common::params::sps::CropRect;
+    use h264r_common::params::{ScalingLists, Vui};
+
+    use crate::slice::SliceType;
+
+    fn test_sps(max_refs: u8, vui: Option<Vui>) -> Sps {
+        Sps {
+            profile_idc: 66,
+            constraint_flags: 0xC0,
+            level_idc: 20,
+            id: 0,
+            log2_max_frame_num_minus4: 0, // max_frame_num = 16
+            pic_order_cnt_type: 2,
+            log2_max_pic_order_cnt_lsb_minus4: 0,
+            delta_pic_order_always_zero_flag: false,
+            offset_for_non_ref_pic: 0,
+            offset_for_top_to_bottom_field: 0,
+            offset_for_ref_frame: Vec::new(),
+            max_num_ref_frames: max_refs,
+            gaps_in_frame_num_allowed: false,
+            width_in_mbs: 1,
+            height_in_mbs: 1,
+            direct_8x8_inference_flag: true,
+            crop: CropRect::default(),
+            scaling_matrix_present: false,
+            scaling_lists: ScalingLists::flat(),
+            vui,
+        }
+    }
+
+    fn test_slice(
+        slice_type: SliceType,
+        frame_num: u32,
+        is_idr: bool,
+        mmco_ops: Vec<MmcoOp>,
+    ) -> SliceHeader {
+        SliceHeader {
+            first_mb_in_slice: 0,
+            slice_type,
+            pps_id: 0,
+            frame_num,
+            is_idr,
+            idr_pic_id: 0,
+            pic_order_cnt_lsb: 0,
+            delta_pic_order_cnt_bottom: 0,
+            delta_pic_order_cnt: [0, 0],
+            direct_spatial_mv_pred_flag: false,
+            num_ref_idx_l0_active: 2,
+            num_ref_idx_l1_active: 1,
+            ref_pic_list_mod_l0: Vec::new(),
+            ref_pic_list_mod_l1: Vec::new(),
+            pred_weight_table: None,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            mmco_ops,
+            cabac_init_idc: 0,
+            slice_qp_y: 26,
+            disable_deblocking_filter_idc: 1,
+            slice_alpha_c0_offset: 0,
+            slice_beta_offset: 0,
+            nal_ref_idc: 2,
+        }
+    }
+
+    fn test_pic(pts: i64, poc: i32, frame_num: u32) -> DpbPicture {
+        DpbPicture {
+            frame: FrameBuf::new(16, 16, ColorFacts::UNSPECIFIED, pts).unwrap(),
+            poc,
+            frame_num,
+            frame_num_wrap: frame_num as i32,
+            ref_status: RefStatus::Unused,
+            needed_for_output: true,
+            mv_l0: Vec::new(),
+            ref_idx_l0: Vec::new(),
+            ref_poc_l0: Vec::new(),
+            mv_l1: Vec::new(),
+            ref_idx_l1: Vec::new(),
+            ref_poc_l1: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mmco_reset_all_flushes_prior_outputs_and_resets_poc_type2() {
+        let sps = test_sps(
+            2,
+            Some(Vui {
+                bitstream_restriction: Some((2, 4)),
+                ..Vui::default()
+            }),
+        );
+        let mut dpb = Dpb::new();
+
+        let sh0 = test_slice(SliceType::I, 0, true, Vec::new());
+        let poc0 = dpb.compute_poc(&sps, &sh0);
+        dpb.insert_picture(&sps, &sh0, test_pic(0, poc0, 0))
+            .unwrap();
+
+        let sh1 = test_slice(SliceType::P, 5, false, Vec::new());
+        let poc1 = dpb.compute_poc(&sps, &sh1);
+        dpb.insert_picture(&sps, &sh1, test_pic(1, poc1, 5))
+            .unwrap();
+        assert!(dpb.pop_output().is_none());
+
+        // MMCO 5 (ResetAll) must flush prior outputs before cur and reset POC type 2 state.
+        let sh2 = test_slice(SliceType::P, 6, false, vec![MmcoOp::ResetAll]);
+        let poc2 = dpb.compute_poc(&sps, &sh2);
+        dpb.insert_picture(&sps, &sh2, test_pic(2, poc2, 6))
+            .unwrap();
+
+        assert_eq!(dpb.pop_output().unwrap().pts, 0);
+        assert_eq!(dpb.pop_output().unwrap().pts, 1);
+        assert!(dpb.pop_output().is_none());
+
+        // Next picture with frame_num=1 must compute POC=2 (not wrapped +32 from prev_frame_num=6).
+        let sh3 = test_slice(SliceType::P, 1, false, Vec::new());
+        assert_eq!(dpb.compute_poc(&sps, &sh3), 2);
+
+        dpb.flush_to_output();
+        assert_eq!(dpb.pop_output().unwrap().pts, 2);
+    }
+
+    #[test]
+    fn non_idr_i_slice_frame_num_wrap_evicts_oldest_short_term_ref() {
+        let sps = test_sps(2, None);
+        let mut dpb = Dpb::new();
+
+        let sh0 = test_slice(SliceType::I, 0, true, Vec::new());
+        let poc0 = dpb.compute_poc(&sps, &sh0);
+        dpb.insert_picture(&sps, &sh0, test_pic(0, poc0, 0))
+            .unwrap();
+
+        let sh14 = test_slice(SliceType::P, 14, false, Vec::new());
+        let poc14 = dpb.compute_poc(&sps, &sh14);
+        dpb.insert_picture(&sps, &sh14, test_pic(14, poc14, 14))
+            .unwrap();
+
+        let sh15 = test_slice(SliceType::P, 15, false, Vec::new());
+        let poc15 = dpb.compute_poc(&sps, &sh15);
+        dpb.insert_picture(&sps, &sh15, test_pic(15, poc15, 15))
+            .unwrap();
+
+        // Non-IDR I slices wrap frame_num to 0 then 1 without calling build_ref_list_l0.
+        // Without update_frame_num_wrap in insert_picture, fn=15 retains stale wrap=15 > 0
+        // and fn=0 (pts=16) would be evicted at fn=1 instead of fn=15 (pts=15).
+        let sh_wrap0 = test_slice(SliceType::I, 0, false, Vec::new());
+        let poc_wrap0 = dpb.compute_poc(&sps, &sh_wrap0);
+        dpb.insert_picture(&sps, &sh_wrap0, test_pic(16, poc_wrap0, 0))
+            .unwrap();
+
+        let sh_wrap1 = test_slice(SliceType::I, 1, false, Vec::new());
+        let poc_wrap1 = dpb.compute_poc(&sps, &sh_wrap1);
+        dpb.insert_picture(&sps, &sh_wrap1, test_pic(17, poc_wrap1, 1))
+            .unwrap();
+
+        let sh_next = test_slice(SliceType::P, 2, false, Vec::new());
+        let poc_next = dpb.compute_poc(&sps, &sh_next);
+        let l0 = dpb.build_ref_list_l0(&sps, &sh_next, poc_next);
+        let ref_pts: Vec<i64> = l0
+            .iter()
+            .map(|&idx| dpb.get(idx).unwrap().frame.pts)
+            .collect();
+        assert_eq!(ref_pts, vec![17, 16]);
     }
 }
