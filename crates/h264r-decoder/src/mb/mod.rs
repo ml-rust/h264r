@@ -1,0 +1,228 @@
+//! Macroblock decoding, reconstruction, and in-loop deblocking for I, P, and B slices.
+
+mod cavlc;
+mod cavlc_inter;
+mod deblock;
+mod inter_mc;
+mod intra_ref;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;
+
+pub use cavlc::decode_cavlc_slice;
+pub use deblock::deblock_picture;
+pub(crate) use inter_mc::{decode_skip_mb, mc_p_partition};
+pub(crate) use intra_ref::{
+    gather_intra_4x4_ref, gather_intra_8x8_ref, gather_intra_16x16_ref, recon_chroma_from_coeffs,
+    write_intra_chroma_pred,
+};
+
+use h264r_common::deblock::BlockDeblockInfo;
+
+/// Per-picture macroblock decode context holding neighbor state for CAVLC/CABAC/MV/intra/deblock.
+pub struct PictureState {
+    /// Width in macroblocks.
+    pub mb_w: usize,
+    /// Height in macroblocks.
+    pub mb_h: usize,
+    /// Current picture POC (for temporal direct and implicit weighted bipred).
+    pub cur_poc: i32,
+    /// Per-4x4-block non-zero coefficient counts for luma (`4*mb_w * 4*mb_h`).
+    pub nz_luma: Vec<u8>,
+    /// Per-4x4-block non-zero coefficient counts for Cb and Cr (`2*mb_w * 2*mb_h` each).
+    pub nz_cb: Vec<u8>,
+    /// Cr non-zero counts.
+    pub nz_cr: Vec<u8>,
+    /// Per-4x4 intra prediction mode (default 2 = DC).
+    pub intra_4x4_mode: Vec<u8>,
+    /// Per-MB QP.
+    pub mb_qp: Vec<u8>,
+    /// Per-MB intra flag.
+    pub mb_is_intra: Vec<bool>,
+    /// Per-MB `mb_skip_flag`.
+    pub mb_skip: Vec<bool>,
+    /// Per-MB `I_NxN` (`I_4x4` or `I_8x8`) flag.
+    pub mb_is_i_nxn: Vec<bool>,
+    /// Per-MB `I_PCM` flag.
+    pub mb_is_pcm: Vec<bool>,
+    /// Per-MB `transform_size_8x8_flag`.
+    pub mb_transform_8x8: Vec<bool>,
+    /// Per-MB `intra_chroma_pred_mode` (`0..=3`).
+    pub intra_chroma_mode: Vec<u8>,
+    /// Per-MB packed CBP (`(cbp_chroma << 4) | cbp_luma`).
+    pub mb_cbp: Vec<u8>,
+    /// Per-4x4 L0 motion vector (for temporal B_Direct and MVP).
+    pub mv_l0: Vec<[i16; 2]>,
+    /// Per-4x4 L0 motion vector difference (for CABAC `mvd_l0` context).
+    pub mvd_l0: Vec<[i16; 2]>,
+    /// Per-4x4 L0 reference POC.
+    pub ref_poc_l0: Vec<Option<i32>>,
+    /// Per-4x4 L0 reference index (`-1` = unused).
+    pub ref_idx_l0: Vec<i8>,
+    /// Per-4x4 L1 motion vector (for L1 prediction and MVP).
+    pub mv_l1: Vec<[i16; 2]>,
+    /// Per-4x4 L1 motion vector difference (for CABAC `mvd_l1` context).
+    pub mvd_l1: Vec<[i16; 2]>,
+    /// Per-4x4 L1 reference POC.
+    pub ref_poc_l1: Vec<Option<i32>>,
+    /// Per-4x4 L1 reference index (`-1` = unused).
+    pub ref_idx_l1: Vec<i8>,
+    /// Per-MB direct (`B_Skip` or `B_Direct_16x16`) flag.
+    pub mb_is_direct: Vec<bool>,
+    /// Per-4x4 direct (`B_Skip`, `B_Direct_16x16`, or `B_Direct_8x8`) flag.
+    pub b4_is_direct: Vec<bool>,
+    /// Per-MB `coded_block_flag` for `Intra_16x16` Luma DC.
+    pub cbf_luma_dc: Vec<bool>,
+    /// Per-4x4 `coded_block_flag` for Luma AC / Luma 4x4.
+    pub cbf_luma_ac: Vec<bool>,
+    /// Per-MB `coded_block_flag` for Cb DC.
+    pub cbf_cb_dc: Vec<bool>,
+    /// Per-MB `coded_block_flag` for Cr DC.
+    pub cbf_cr_dc: Vec<bool>,
+    /// Per-4x4 chroma `coded_block_flag` for Cb AC.
+    pub cbf_cb_ac: Vec<bool>,
+    /// Per-4x4 chroma `coded_block_flag` for Cr AC.
+    pub cbf_cr_ac: Vec<bool>,
+    /// Whether the previous MB in slice order had a non-zero `mb_qp_delta`.
+    pub prev_qp_delta_nz: bool,
+    /// Per-4x4 deblocking metadata.
+    pub deblock_info: Vec<BlockDeblockInfo>,
+}
+
+impl PictureState {
+    /// Allocate state arrays for a picture of `mb_w x mb_h` macroblocks.
+    #[must_use]
+    pub fn new(mb_w: usize, mb_h: usize, init_qp: u8) -> Self {
+        let total_mbs = mb_w * mb_h;
+        let b4_count = (mb_w * 4) * (mb_h * 4);
+        let bc_count = (mb_w * 2) * (mb_h * 2);
+        Self {
+            mb_w,
+            mb_h,
+            cur_poc: 0,
+            nz_luma: vec![0; b4_count],
+            nz_cb: vec![0; bc_count],
+            nz_cr: vec![0; bc_count],
+            intra_4x4_mode: vec![2; b4_count],
+            mb_qp: vec![init_qp; total_mbs],
+            mb_is_intra: vec![false; total_mbs],
+            mb_skip: vec![false; total_mbs],
+            mb_is_i_nxn: vec![false; total_mbs],
+            mb_is_pcm: vec![false; total_mbs],
+            mb_transform_8x8: vec![false; total_mbs],
+            intra_chroma_mode: vec![0; total_mbs],
+            mb_cbp: vec![0; total_mbs],
+            mv_l0: vec![[0, 0]; b4_count],
+            mvd_l0: vec![[0, 0]; b4_count],
+            ref_poc_l0: vec![None; b4_count],
+            ref_idx_l0: vec![-1; b4_count],
+            mv_l1: vec![[0, 0]; b4_count],
+            mvd_l1: vec![[0, 0]; b4_count],
+            ref_poc_l1: vec![None; b4_count],
+            ref_idx_l1: vec![-1; b4_count],
+            mb_is_direct: vec![false; total_mbs],
+            b4_is_direct: vec![false; b4_count],
+            cbf_luma_dc: vec![false; total_mbs],
+            cbf_luma_ac: vec![false; b4_count],
+            cbf_cb_dc: vec![false; total_mbs],
+            cbf_cr_dc: vec![false; total_mbs],
+            cbf_cb_ac: vec![false; bc_count],
+            cbf_cr_ac: vec![false; bc_count],
+            prev_qp_delta_nz: false,
+            deblock_info: vec![BlockDeblockInfo::default(); b4_count],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn b4_idx(&self, bx: usize, by: usize) -> usize {
+        by * (self.mb_w * 4) + bx
+    }
+
+    #[inline]
+    pub(crate) fn bc_idx(&self, bx: usize, by: usize) -> usize {
+        by * (self.mb_w * 2) + bx
+    }
+
+    fn neighbor_nc(arr: &[u8], stride: usize, bx: usize, by: usize) -> i8 {
+        let left = (bx > 0).then(|| arr[by * stride + bx - 1]);
+        let top = (by > 0).then(|| arr[(by - 1) * stride + bx]);
+        match (left, top) {
+            (Some(a), Some(b)) => ((u16::from(a) + u16::from(b) + 1) >> 1) as i8,
+            (Some(a), None) => a as i8,
+            (None, Some(b)) => b as i8,
+            (None, None) => 0,
+        }
+    }
+
+    fn luma_nc(&self, bx: usize, by: usize) -> i8 {
+        Self::neighbor_nc(&self.nz_luma, self.mb_w * 4, bx, by)
+    }
+
+    fn chroma_nc(&self, is_cr: bool, bx: usize, by: usize) -> i8 {
+        let arr = if is_cr { &self.nz_cr } else { &self.nz_cb };
+        Self::neighbor_nc(arr, self.mb_w * 2, bx, by)
+    }
+
+    /// Median motion vector predictor for a 16x16 macroblock (Clause 8.4.1.3.1).
+    pub(crate) fn mvp_16x16(&self, mb_x: usize, mb_y: usize, ref_idx: i8) -> [i16; 2] {
+        self.mvp_16x16_list(&self.mv_l0, &self.ref_idx_l0, mb_x, mb_y, ref_idx)
+    }
+
+    /// Median motion vector predictor for a 16x16 macroblock on either L0 or L1 (Clause 8.4.1.3.1).
+    pub(crate) fn mvp_16x16_list(
+        &self,
+        mv_list: &[[i16; 2]],
+        ref_idx_list: &[i8],
+        mb_x: usize,
+        mb_y: usize,
+        ref_idx: i8,
+    ) -> [i16; 2] {
+        let bx = mb_x * 4;
+        let by = mb_y * 4;
+        let a = if bx > 0 {
+            let idx = self.b4_idx(bx - 1, by);
+            Some((mv_list[idx], ref_idx_list[idx]))
+        } else {
+            None
+        };
+        let b = if by > 0 {
+            let idx = self.b4_idx(bx, by - 1);
+            Some((mv_list[idx], ref_idx_list[idx]))
+        } else {
+            None
+        };
+        let c = if by > 0 && bx + 4 < self.mb_w * 4 {
+            let idx = self.b4_idx(bx + 4, by - 1);
+            Some((mv_list[idx], ref_idx_list[idx]))
+        } else if by > 0 && bx > 0 {
+            let idx = self.b4_idx(bx - 1, by - 1);
+            Some((mv_list[idx], ref_idx_list[idx]))
+        } else {
+            None
+        };
+
+        let mut matched_mv = [0i16; 2];
+        let mut match_count = 0usize;
+        for n in [a, b, c].into_iter().flatten() {
+            if n.1 == ref_idx {
+                matched_mv = n.0;
+                match_count += 1;
+            }
+        }
+        if match_count == 1 {
+            return matched_mv;
+        }
+        if b.is_none() && c.is_none() {
+            return a.map_or([0, 0], |x| x.0);
+        }
+        let va = a.map_or([0, 0], |x| x.0);
+        let vb = b.map_or([0, 0], |x| x.0);
+        let vc = c.map_or([0, 0], |x| x.0);
+        [median3(va[0], vb[0], vc[0]), median3(va[1], vb[1], vc[1])]
+    }
+}
+
+#[inline]
+fn median3(a: i16, b: i16, c: i16) -> i16 {
+    a.max(b).min(c.max(a.min(b)))
+}
