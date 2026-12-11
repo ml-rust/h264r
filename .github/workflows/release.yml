@@ -117,7 +117,7 @@ jobs:
         run: bash scripts/ci/changelog_section.sh "$BASE_VERSION" /tmp/release-notes.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60
         with:
           tag_name: ${{ inputs.tag }}
           name: v${{ needs.validate.outputs.version }}
