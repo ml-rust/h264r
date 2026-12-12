@@ -18,5 +18,5 @@ mod mb;
 pub mod me;
 pub mod rate_control;
 
-pub use config::{EncoderConfig, Packet, RateControl};
+pub use config::{EncoderConfig, Packet, Preset, RateControl};
 pub use encoder::Encoder;

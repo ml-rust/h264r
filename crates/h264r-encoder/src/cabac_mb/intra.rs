@@ -3,6 +3,7 @@ use h264r_common::params::Pps;
 use h264r_common::tables::scan::{BLOCK_4X4_XY, ZIGZAG_8X8};
 
 use crate::cabac_write::CabacEncoder;
+use crate::config::Preset;
 use crate::cost::lambda_motion;
 use crate::encoder::EncState;
 use crate::intra4x4::{Intra4x4Prep, intra_4x4_mpm, prepare_intra_4x4_mb, recon_intra_4x4_mb};
@@ -18,7 +19,7 @@ use super::residual::{
 /// Prepared intra macroblock candidates and biased SATD costs for one macroblock.
 pub(crate) struct IntraCandidates {
     i16x16: Intra16x16Prep,
-    i4x4: Intra4x4Prep,
+    i4x4: Option<Intra4x4Prep>,
     i8x8: Option<Intra8x8Prep>,
     i16_cost: u32,
     i4_cost: u32,
@@ -38,12 +39,9 @@ impl IntraCandidates {
         qp: u8,
         qp_c: u8,
         slice_kind: CabacSliceKind,
+        preset: Preset,
     ) -> Self {
         let i16x16 = prepare_intra_16x16_mb(src, recon, mb_x, mb_y, qp, qp_c);
-        let i4x4 = prepare_intra_4x4_mb(src, recon, state, mb_x, mb_y, qp);
-        let i8x8 = pps
-            .transform_8x8_mode_flag
-            .then(|| prepare_intra_8x8_mb(src, recon, state, mb_x, mb_y, qp));
         // Bias intra modes in P/B slices by approximate `mb_type` header bit overhead.
         let (i16_pen, inxn_pen) = match slice_kind {
             CabacSliceKind::I => (0, 0),
@@ -53,10 +51,20 @@ impl IntraCandidates {
             }
         };
         let i16_cost = i16x16.luma_satd.saturating_add(i16_pen);
-        let i4_cost = i4x4.total_cost.saturating_add(inxn_pen);
-        let i8_cost = i8x8
-            .as_ref()
-            .map_or(u32::MAX, |p8| p8.total_cost.saturating_add(inxn_pen));
+        let (i4x4, i8x8, i4_cost, i8_cost) = match preset {
+            Preset::Balanced => {
+                let i4 = prepare_intra_4x4_mb(src, recon, state, mb_x, mb_y, qp);
+                let i8 = pps
+                    .transform_8x8_mode_flag
+                    .then(|| prepare_intra_8x8_mb(src, recon, state, mb_x, mb_y, qp));
+                let c4 = i4.total_cost.saturating_add(inxn_pen);
+                let c8 = i8
+                    .as_ref()
+                    .map_or(u32::MAX, |p8| p8.total_cost.saturating_add(inxn_pen));
+                (Some(i4), i8, c4, c8)
+            }
+            Preset::FastScreen => (None, None, u32::MAX, u32::MAX),
+        };
         Self {
             i16x16,
             i4x4,
@@ -102,7 +110,9 @@ pub(crate) fn encode_best_intra_mb_cabac(
             p8,
             &cand.i16x16,
         );
-    } else if cand.i4_cost < cand.i16_cost {
+    } else if let Some(ref p4) = cand.i4x4
+        && cand.i4_cost < cand.i16_cost
+    {
         encode_i4x4_mb_cabac(
             cabac,
             recon,
@@ -112,7 +122,7 @@ pub(crate) fn encode_best_intra_mb_cabac(
             qp_c,
             pps,
             slice_kind,
-            &cand.i4x4,
+            p4,
             &cand.i16x16,
         );
     } else {

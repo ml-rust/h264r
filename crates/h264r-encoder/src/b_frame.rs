@@ -15,6 +15,7 @@ use crate::cabac_mb::{
     encode_cbp_cabac, encode_luma_4x4_blocks_cabac, encode_mvd_comp_cabac, encode_use_8x8_cabac,
 };
 use crate::cabac_write::CabacEncoder;
+use crate::config::Preset;
 use crate::cost::{lambda_motion, satd_16x16};
 use crate::encoder::{EncState, compute_deterministic_mvs};
 use crate::mb::{copy_mb_planes, deblock_recon, quant_chroma_mb, quant_inter_luma_mb};
@@ -79,14 +80,15 @@ pub(crate) fn encode_b_slice_cabac(
     poc_lsb: u32,
     qp: u8,
     threads: usize,
+    preset: Preset,
 ) -> Vec<u8> {
     let mb_w = sps.width_in_mbs as usize;
     let mb_h = sps.height_in_mbs as usize;
     let total_mbs = mb_w * mb_h;
     let mut state = EncState::new(mb_w, mb_h);
 
-    let pre_mvs_l0 = compute_deterministic_mvs(src, ref_l0, mb_w, mb_h, qp, threads);
-    let pre_mvs_l1 = compute_deterministic_mvs(src, ref_l1, mb_w, mb_h, qp, threads);
+    let pre_mvs_l0 = compute_deterministic_mvs(src, ref_l0, mb_w, mb_h, qp, threads, preset);
+    let pre_mvs_l1 = compute_deterministic_mvs(src, ref_l1, mb_w, mb_h, qp, threads, preset);
 
     let mut w = BitWriter::with_capacity(total_mbs * 24);
     write_b_slice_header(&mut w, sps, pps, frame_num, poc_lsb, qp);
@@ -168,6 +170,7 @@ pub(crate) fn encode_b_slice_cabac(
                 qp,
                 qp_c,
                 CabacSliceKind::B,
+                preset,
             );
             let best_intra_cost = intra.best_cost();
 

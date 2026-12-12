@@ -16,6 +16,7 @@ use h264r_common::params::{Pps, Sps};
 use h264r_common::tables::scan::chroma_qp;
 
 use crate::cabac_write::CabacEncoder;
+use crate::config::Preset;
 use crate::cost::{lambda_motion, satd_16x16};
 use crate::encoder::{
     EncState, compute_deterministic_mvs, write_i_slice_header, write_p_slice_header,
@@ -39,6 +40,7 @@ pub(crate) fn encode_i_slice_cabac(
     pps: &Pps,
     idr_pic_id: u32,
     qp: u8,
+    preset: Preset,
 ) -> Vec<u8> {
     let mb_w = sps.width_in_mbs as usize;
     let mb_h = sps.height_in_mbs as usize;
@@ -64,6 +66,7 @@ pub(crate) fn encode_i_slice_cabac(
                 qp,
                 qp_c,
                 CabacSliceKind::I,
+                preset,
             );
             encode_best_intra_mb_cabac(
                 &mut cabac,
@@ -106,12 +109,13 @@ pub(crate) fn encode_p_slice_cabac_with_state(
     poc_lsb: u32,
     qp: u8,
     threads: usize,
+    preset: Preset,
 ) -> (Vec<u8>, Vec<[i16; 2]>, Vec<i8>) {
     let mb_w = sps.width_in_mbs as usize;
     let mb_h = sps.height_in_mbs as usize;
     let total_mbs = mb_w * mb_h;
     let mut state = EncState::new(mb_w, mb_h);
-    let pre_mvs = compute_deterministic_mvs(src, ref_pic, mb_w, mb_h, qp, threads);
+    let pre_mvs = compute_deterministic_mvs(src, ref_pic, mb_w, mb_h, qp, threads, preset);
 
     let mut w = BitWriter::with_capacity(total_mbs * 24);
     write_p_slice_header(&mut w, sps, pps, frame_num, poc_lsb, qp);
@@ -142,6 +146,7 @@ pub(crate) fn encode_p_slice_cabac_with_state(
                 qp,
                 qp_c,
                 CabacSliceKind::P,
+                preset,
             );
             let best_intra_cost = intra.best_cost();
             if prep.cbp_luma == 0

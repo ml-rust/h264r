@@ -14,7 +14,7 @@ use h264r_common::params::{Pps, Profile, ScalingLists, Sps, Vui};
 use h264r_common::tables::cavlc::CBP_INTER_420;
 use h264r_common::tables::scan::chroma_qp;
 
-use crate::config::{EncoderConfig, Packet};
+use crate::config::{EncoderConfig, Packet, Preset};
 use crate::cost::{lambda_motion, satd_16x16};
 use crate::intra4x4::prepare_intra_4x4_mb;
 use crate::mb::{
@@ -22,7 +22,7 @@ use crate::mb::{
     prepare_intra_16x16_mb, prepare_p_mb, recon_p_16x16_luma, recon_p_skip_mb,
     write_and_recon_chroma,
 };
-use crate::me::{mv_cost, search_16x16};
+use crate::me::{mv_cost, search_16x16_with_preset};
 use crate::rate_control::RateController;
 
 type AnchorMotion = (Vec<[i16; 2]>, Vec<Option<i32>>);
@@ -86,7 +86,11 @@ impl Encoder {
         };
         let vui = Vui::from_color_and_timing(
             config.color,
-            Some((config.fps_den, config.fps_num.saturating_mul(2), true)),
+            Some((
+                config.fps_den,
+                config.fps_num.saturating_mul(2),
+                config.fixed_frame_rate,
+            )),
             bitstream_restriction,
         );
         let sps = Sps {
@@ -278,7 +282,15 @@ impl Encoder {
             pts,
         )?;
         let slice_nal = if is_idr {
-            let nal = encode_i_slice(src, &mut recon, &self.sps, &self.pps, self.idr_pic_id, qp);
+            let nal = encode_i_slice(
+                src,
+                &mut recon,
+                &self.sps,
+                &self.pps,
+                self.idr_pic_id,
+                qp,
+                self.config.preset,
+            );
             self.idr_pic_id = (self.idr_pic_id + 1) & 1;
             nal
         } else {
@@ -296,6 +308,7 @@ impl Encoder {
                 poc_lsb,
                 qp,
                 self.config.threads,
+                self.config.preset,
             )
         };
 
@@ -327,7 +340,15 @@ impl Encoder {
             self.config.color,
             pts,
         )?;
-        let slice_nal = encode_i_slice(src, &mut recon, &self.sps, &self.pps, self.idr_pic_id, qp);
+        let slice_nal = encode_i_slice(
+            src,
+            &mut recon,
+            &self.sps,
+            &self.pps,
+            self.idr_pic_id,
+            qp,
+            self.config.preset,
+        );
         self.idr_pic_id = (self.idr_pic_id + 1) & 1;
 
         let data = self.package_nals(true, &slice_nal)?;
@@ -382,6 +403,7 @@ impl Encoder {
             anchor_poc_lsb,
             anchor_qp,
             self.config.threads,
+            self.config.preset,
         );
         let anchor_ref_poc_l0: Vec<Option<i32>> = anchor_ref_idx_l0
             .iter()
@@ -433,6 +455,7 @@ impl Encoder {
                 b_poc_lsb,
                 b_qp,
                 self.config.threads,
+                self.config.preset,
             );
 
             let b_data = self.package_nals(false, &b_nal)?;
@@ -481,10 +504,14 @@ impl Encoder {
     }
 
     fn record_recon(&mut self, pts: i64, recon: FrameBuf) {
-        self.last_recon = Some(recon.clone());
-        self.recon_by_pts.insert(pts, recon);
-        while self.recon_by_pts.len() > 128 {
-            self.recon_by_pts.pop_first();
+        if self.config.keep_reconstructed {
+            self.last_recon = Some(recon.clone());
+            self.recon_by_pts.insert(pts, recon);
+            while self.recon_by_pts.len() > 128 {
+                self.recon_by_pts.pop_first();
+            }
+        } else {
+            self.last_recon = Some(recon);
         }
     }
 }
@@ -733,9 +760,10 @@ fn encode_i_slice(
     pps: &Pps,
     idr_pic_id: u32,
     qp: u8,
+    preset: Preset,
 ) -> Vec<u8> {
     if pps.entropy_coding_mode_flag {
-        return crate::cabac_mb::encode_i_slice_cabac(src, recon, sps, pps, idr_pic_id, qp);
+        return crate::cabac_mb::encode_i_slice_cabac(src, recon, sps, pps, idr_pic_id, qp, preset);
     }
     let mb_w = sps.width_in_mbs as usize;
     let mb_h = sps.height_in_mbs as usize;
@@ -748,13 +776,24 @@ fn encode_i_slice(
     for mb_y in 0..mb_h {
         for mb_x in 0..mb_w {
             let i16x16 = prepare_intra_16x16_mb(src, recon, mb_x, mb_y, qp, qp_c);
-            let i4x4 = prepare_intra_4x4_mb(src, recon, &state, mb_x, mb_y, qp);
-            if i4x4.total_cost < i16x16.luma_satd {
-                encode_intra_4x4_mb(
-                    &mut w, recon, &mut state, mb_x, mb_y, qp_c, &i4x4, &i16x16, 0,
-                );
-            } else {
-                encode_intra_16x16_mb(&mut w, recon, &mut state, mb_x, mb_y, qp, qp_c, &i16x16, 0);
+            match preset {
+                Preset::Balanced => {
+                    let i4x4 = prepare_intra_4x4_mb(src, recon, &state, mb_x, mb_y, qp);
+                    if i4x4.total_cost < i16x16.luma_satd {
+                        encode_intra_4x4_mb(
+                            &mut w, recon, &mut state, mb_x, mb_y, qp_c, &i4x4, &i16x16, 0,
+                        );
+                    } else {
+                        encode_intra_16x16_mb(
+                            &mut w, recon, &mut state, mb_x, mb_y, qp, qp_c, &i16x16, 0,
+                        );
+                    }
+                }
+                Preset::FastScreen => {
+                    encode_intra_16x16_mb(
+                        &mut w, recon, &mut state, mb_x, mb_y, qp, qp_c, &i16x16, 0,
+                    );
+                }
             }
         }
     }
@@ -783,9 +822,10 @@ fn encode_p_slice(
     poc_lsb: u32,
     qp: u8,
     threads: usize,
+    preset: Preset,
 ) -> Vec<u8> {
     encode_p_slice_with_state(
-        src, ref_pic, recon, sps, pps, frame_num, poc_lsb, qp, threads,
+        src, ref_pic, recon, sps, pps, frame_num, poc_lsb, qp, threads, preset,
     )
     .0
 }
@@ -801,10 +841,11 @@ fn encode_p_slice_with_state(
     poc_lsb: u32,
     qp: u8,
     threads: usize,
+    preset: Preset,
 ) -> (Vec<u8>, Vec<[i16; 2]>, Vec<i8>) {
     if pps.entropy_coding_mode_flag {
         return crate::cabac_mb::encode_p_slice_cabac_with_state(
-            src, ref_pic, recon, sps, pps, frame_num, poc_lsb, qp, threads,
+            src, ref_pic, recon, sps, pps, frame_num, poc_lsb, qp, threads, preset,
         );
     }
     let mb_w = sps.width_in_mbs as usize;
@@ -813,7 +854,8 @@ fn encode_p_slice_with_state(
 
     // Pre-compute deterministic per-MB motion vectors (parallelized by row when `threading` enabled).
     // Uses zero-MVP initial search per MB so results are strictly independent of thread count!
-    let pre_mvs: Vec<[i16; 2]> = compute_deterministic_mvs(src, ref_pic, mb_w, mb_h, qp, threads);
+    let pre_mvs: Vec<[i16; 2]> =
+        compute_deterministic_mvs(src, ref_pic, mb_w, mb_h, qp, threads, preset);
 
     let mut w = BitWriter::with_capacity(mb_w * mb_h * 24);
     write_p_slice_header(&mut w, sps, pps, frame_num, poc_lsb, qp);
@@ -834,10 +876,15 @@ fn encode_p_slice_with_state(
                 .saturating_add(mv_cost(prep.mv, prep.mvp, lambda))
                 .saturating_add(lambda.saturating_mul(3));
             let i16x16 = prepare_intra_16x16_mb(src, recon, mb_x, mb_y, qp, qp_c);
-            let i4x4 = prepare_intra_4x4_mb(src, recon, &state, mb_x, mb_y, qp);
             let i16_cost = i16x16.luma_satd.saturating_add(lambda.saturating_mul(6));
-            let i4_cost = i4x4.total_cost.saturating_add(lambda.saturating_mul(4));
-            let best_intra_cost = i16_cost.min(i4_cost);
+            let (i4x4, i4_cost, best_intra_cost) = match preset {
+                Preset::Balanced => {
+                    let i4 = prepare_intra_4x4_mb(src, recon, &state, mb_x, mb_y, qp);
+                    let c4 = i4.total_cost.saturating_add(lambda.saturating_mul(4));
+                    (Some(i4), c4, i16_cost.min(c4))
+                }
+                Preset::FastScreen => (None, u32::MAX, i16_cost),
+            };
 
             // Check P_Skip eligibility: zero residual, MV equals P_Skip MV, and cheaper than intra.
             if prep.cbp_luma == 0
@@ -855,9 +902,11 @@ fn encode_p_slice_with_state(
             skip_run = 0;
 
             if best_intra_cost < p_cost {
-                if i4_cost < i16_cost {
+                if let Some(ref i4) = i4x4
+                    && i4_cost < i16_cost
+                {
                     encode_intra_4x4_mb(
-                        &mut w, recon, &mut state, mb_x, mb_y, qp_c, &i4x4, &i16x16, 5,
+                        &mut w, recon, &mut state, mb_x, mb_y, qp_c, i4, &i16x16, 5,
                     );
                 } else {
                     encode_intra_16x16_mb(
@@ -916,6 +965,7 @@ pub(crate) fn compute_deterministic_mvs(
     mb_h: usize,
     qp: u8,
     threads: usize,
+    preset: Preset,
 ) -> Vec<[i16; 2]> {
     #[cfg(feature = "threading")]
     if threads > 1 && mb_w > 0 {
@@ -925,7 +975,8 @@ pub(crate) fn compute_deterministic_mvs(
             .enumerate()
             .for_each(|(mb_y, row)| {
                 for (mb_x, slot) in row.iter_mut().enumerate() {
-                    *slot = search_16x16(src, ref_pic, mb_x, mb_y, [0, 0], qp).mv;
+                    *slot =
+                        search_16x16_with_preset(src, ref_pic, mb_x, mb_y, [0, 0], qp, preset).mv;
                 }
             });
         return mvs;
@@ -934,7 +985,7 @@ pub(crate) fn compute_deterministic_mvs(
     let mut mvs = Vec::with_capacity(mb_w * mb_h);
     for mb_y in 0..mb_h {
         for mb_x in 0..mb_w {
-            mvs.push(search_16x16(src, ref_pic, mb_x, mb_y, [0, 0], qp).mv);
+            mvs.push(search_16x16_with_preset(src, ref_pic, mb_x, mb_y, [0, 0], qp, preset).mv);
         }
     }
     mvs

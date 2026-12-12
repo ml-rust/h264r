@@ -18,6 +18,16 @@ pub enum RateControl {
     },
 }
 
+/// Encoding speed/quality preset for [`EncoderConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Preset {
+    /// Full intra mode search and 8-iteration hex ME (`[-128, 128]` qpel).
+    #[default]
+    Balanced,
+    /// Faster screen-content preset (`Intra_16x16` only, 2-iteration hex ME clamped to `[-32, 32]` qpel).
+    FastScreen,
+}
+
 /// Configuration for [`crate::Encoder`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncoderConfig {
@@ -45,6 +55,12 @@ pub struct EncoderConfig {
     pub threads: usize,
     /// Emit Annex B start codes (`true`) or 4-byte length-prefixed (`false`).
     pub annexb: bool,
+    /// Encoding speed/quality preset (`Preset::Balanced` by default).
+    pub preset: Preset,
+    /// Retain recent in-loop reconstructed frames for [`crate::Encoder::last_reconstructed_frames`] and [`crate::Encoder::reconstructed_frame`].
+    pub keep_reconstructed: bool,
+    /// VUI `fixed_frame_rate_flag` signalled in SPS (`true` by default; set `false` for VFR).
+    pub fixed_frame_rate: bool,
 }
 
 impl EncoderConfig {
@@ -64,6 +80,9 @@ impl EncoderConfig {
             fps_den: 1,
             threads: 1,
             annexb: true,
+            preset: Preset::Balanced,
+            keep_reconstructed: false,
+            fixed_frame_rate: true,
         }
     }
 

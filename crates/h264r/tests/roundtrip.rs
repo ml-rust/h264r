@@ -4,12 +4,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use h264r::{
-    AvccConfig, ColorFacts, Config, Decoder, Encoder, Error, FrameView, Profile, RateControl,
+    AvccConfig, ColorFacts, Config, Decoder, Encoder, Error, FrameView, Preset, Profile,
+    RateControl,
 };
 use h264r_common::bits::BitReader;
 use h264r_common::nal::NalUnit;
 use h264r_common::nal::annexb::split_annexb;
-use h264r_common::params::Pps;
+use h264r_common::params::{Pps, Sps};
 
 fn make_gradient_i420(w: usize, h: usize, phase: u8) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut y = vec![0u8; w * h];
@@ -431,6 +432,7 @@ fn b_frame_lookahead_roundtrip_and_determinism() {
                 cfg.gop_length = 8;
                 cfg.rate_control = RateControl::Cqp(22);
                 cfg.threads = threads;
+                cfg.keep_reconstructed = true;
 
                 let mut enc = Encoder::new(cfg).unwrap();
                 for f in 0..8u8 {
@@ -636,6 +638,7 @@ fn scene_cut_intra_fallback_roundtrip_and_determinism() {
             cfg.gop_length = 12;
             cfg.rate_control = RateControl::Cqp(24);
             cfg.threads = threads;
+            cfg.keep_reconstructed = true;
 
             let mut enc = Encoder::new(cfg).unwrap();
             for f in 0..frame_count {
@@ -691,6 +694,144 @@ fn scene_cut_intra_fallback_roundtrip_and_determinism() {
                 dec_f.to_i420_bytes(),
                 enc_r.to_i420_bytes(),
                 "scene-cut roundtrip mismatch at display frame {idx} profile={profile:?} b_frames={b_frames}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keep_reconstructed_false_retains_empty_history_while_p_frames_decode() {
+    let w = 48usize;
+    let h = 32usize;
+    let cw = w / 2;
+    let cfg = Config::new(w as u32, h as u32);
+    assert!(!cfg.keep_reconstructed);
+
+    let mut enc = Encoder::new(cfg).unwrap();
+    let mut pkts = Vec::new();
+    for f in 0..4u8 {
+        let (y, u, v) = make_gradient_i420(w, h, f);
+        let view = FrameView::I420 {
+            width: w as u32,
+            height: h as u32,
+            y: &y,
+            y_stride: w,
+            u: &u,
+            u_stride: cw,
+            v: &v,
+            v_stride: cw,
+        };
+        enc.send(view, i64::from(f) * 33).unwrap();
+        while let Some(pkt) = enc.receive() {
+            pkts.push(pkt);
+        }
+    }
+    assert_eq!(pkts.len(), 4);
+    assert!(enc.last_reconstructed_frames().is_empty());
+    assert!(enc.reconstructed_frame(0).is_none());
+    assert!(enc.last_reconstructed_frame().is_some());
+
+    let mut dec = Decoder::new();
+    for pkt in &pkts {
+        dec.send(&pkt.data).unwrap();
+    }
+    dec.flush();
+    let mut decoded = 0usize;
+    while dec.receive().is_some() {
+        decoded += 1;
+    }
+    assert_eq!(decoded, 4);
+}
+
+#[test]
+fn fixed_frame_rate_false_clears_vui_flag_in_sps() {
+    let mut cfg = Config::new(32, 32);
+    assert!(cfg.fixed_frame_rate);
+    let default_enc = Encoder::new(cfg.clone()).unwrap();
+    let default_avcc = AvccConfig::parse(&default_enc.config_record().unwrap()).unwrap();
+    let default_sps_nal = NalUnit::parse(&default_avcc.sps_nals[0]).unwrap();
+    let default_sps = Sps::parse(&default_sps_nal.rbsp).unwrap();
+    assert_eq!(default_sps.vui.unwrap().timing_info, Some((1, 60, true)));
+
+    cfg.fixed_frame_rate = false;
+    let vfr_enc = Encoder::new(cfg).unwrap();
+    let vfr_avcc = AvccConfig::parse(&vfr_enc.config_record().unwrap()).unwrap();
+    let vfr_sps_nal = NalUnit::parse(&vfr_avcc.sps_nals[0]).unwrap();
+    let vfr_sps = Sps::parse(&vfr_sps_nal.rbsp).unwrap();
+    assert_eq!(vfr_sps.vui.unwrap().timing_info, Some((1, 60, false)));
+}
+
+#[test]
+fn fast_screen_preset_encodes_decodable_annexb_and_avcc_frames() {
+    let w = 64usize;
+    let h = 48usize;
+    let cw = w / 2;
+
+    for (profile, b_frames, annexb) in [
+        (Profile::High, 0u8, true),
+        (Profile::High, 2u8, true),
+        (Profile::ConstrainedBaseline, 0u8, true),
+        (Profile::High, 0u8, false),
+    ] {
+        let mut cfg = Config::new(w as u32, h as u32);
+        cfg.profile = profile;
+        cfg.b_frames = b_frames;
+        cfg.num_refs = if b_frames > 0 { 2 } else { 1 };
+        cfg.preset = Preset::FastScreen;
+        cfg.annexb = annexb;
+        cfg.keep_reconstructed = true;
+        cfg.fixed_frame_rate = false;
+
+        let mut enc = Encoder::new(cfg).unwrap();
+        for f in 0..5u8 {
+            let (y, u, v) = make_scene_cut_frame(w, h, f);
+            let view = FrameView::I420 {
+                width: w as u32,
+                height: h as u32,
+                y: &y,
+                y_stride: w,
+                u: &u,
+                u_stride: cw,
+                v: &v,
+                v_stride: cw,
+            };
+            enc.send(view, i64::from(f) * 100).unwrap();
+        }
+        enc.flush().unwrap();
+
+        let mut pkts = Vec::new();
+        while let Some(pkt) = enc.receive() {
+            pkts.push(pkt);
+        }
+        assert_eq!(pkts.len(), 5);
+        let recons: Vec<_> = enc
+            .last_reconstructed_frames()
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(recons.len(), 5);
+
+        let mut dec = if annexb {
+            Decoder::new()
+        } else {
+            let avcc = enc.config_record().unwrap();
+            Decoder::from_avcc(&avcc).unwrap()
+        };
+        for pkt in &pkts {
+            dec.send(&pkt.data).unwrap();
+        }
+        dec.flush();
+
+        let mut decoded = Vec::new();
+        while let Some(frame) = dec.receive() {
+            decoded.push(frame);
+        }
+        assert_eq!(decoded.len(), 5);
+        for (idx, (dec_f, enc_r)) in decoded.iter().zip(recons.iter()).enumerate() {
+            assert_eq!(
+                dec_f.to_i420_bytes(),
+                enc_r.to_i420_bytes(),
+                "FastScreen mismatch at frame {idx} profile={profile:?} b_frames={b_frames} annexb={annexb}"
             );
         }
     }

@@ -3,6 +3,7 @@
 use h264r_common::frame::FrameBuf;
 use h264r_common::inter::mc_luma;
 
+use crate::config::Preset;
 use crate::cost::{lambda_motion, sad_block, satd_16x16};
 
 /// Result of motion estimation for one 16x16 macroblock.
@@ -41,6 +42,20 @@ pub fn search_16x16(
     mvp: [i16; 2],
     qp: u8,
 ) -> MeResult {
+    search_16x16_with_preset(cur, ref_pic, mb_x, mb_y, mvp, qp, Preset::Balanced)
+}
+
+/// Perform deterministic motion estimation for a 16x16 MB under `preset`.
+#[must_use]
+pub fn search_16x16_with_preset(
+    cur: &FrameBuf,
+    ref_pic: &FrameBuf,
+    mb_x: usize,
+    mb_y: usize,
+    mvp: [i16; 2],
+    qp: u8,
+    preset: Preset,
+) -> MeResult {
     let lambda = lambda_motion(qp);
     let px = (mb_x * 16) as i32;
     let py = (mb_y * 16) as i32;
@@ -78,15 +93,18 @@ pub fn search_16x16(
         }
     }
 
-    // Hexagonal integer search (step = 2 full-pels = 8 qpel, up to 8 iterations).
+    let (hex_iters, mv_limit) = match preset {
+        Preset::Balanced => (8usize, 128i16),
+        Preset::FastScreen => (2usize, 32i16),
+    };
     const HEX: [(i16, i16); 6] = [(-8, 0), (8, 0), (-4, -8), (4, -8), (-4, 8), (4, 8)];
-    for _ in 0..8 {
+    for _ in 0..hex_iters {
         let center = best_mv;
         let mut improved = false;
         for &(dx, dy) in &HEX {
             let cand = [
-                (center[0] + dx).clamp(-128, 128),
-                (center[1] + dy).clamp(-128, 128),
+                (center[0] + dx).clamp(-mv_limit, mv_limit),
+                (center[1] + dy).clamp(-mv_limit, mv_limit),
             ];
             let c = eval_sad(cand, &mut pred_buf);
             if c < best_cost {
@@ -145,5 +163,41 @@ pub fn search_16x16(
     MeResult {
         mv: best_mv,
         cost: best_cost,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use h264r_common::frame::{ColorFacts, FrameBuf};
+
+    use super::*;
+
+    #[test]
+    fn fast_screen_limits_hex_search_range_versus_balanced() -> h264r_common::error::Result<()> {
+        let mut cur = FrameBuf::new(64, 32, ColorFacts::BT709, 0)?;
+        let mut ref_pic = FrameBuf::new(64, 32, ColorFacts::BT709, 0)?;
+
+        let cur_stride = cur.y_stride();
+        let ref_stride = ref_pic.y_stride();
+
+        // Smooth 1D tent peak centered at `col = 8` in `cur` and shifted +12 px (+48 qpel)
+        // in `ref_pic` so every 2-pel hex step moves monotonically closer to `mv_x = +48`.
+        for row in 0usize..16 {
+            for col in 0usize..64 {
+                let cur_d = col.abs_diff(8);
+                let ref_d = col.abs_diff(20);
+                cur.y[row * cur_stride + col] = 235u8.saturating_sub((cur_d * 10) as u8).max(16);
+                ref_pic.y[row * ref_stride + col] =
+                    235u8.saturating_sub((ref_d * 10) as u8).max(16);
+            }
+        }
+
+        let balanced = search_16x16_with_preset(&cur, &ref_pic, 0, 0, [0, 0], 22, Preset::Balanced);
+        let fast = search_16x16_with_preset(&cur, &ref_pic, 0, 0, [0, 0], 22, Preset::FastScreen);
+
+        assert!(balanced.mv[0] >= 40, "balanced mv={:?}", balanced.mv);
+        assert!(fast.mv[0] <= 24, "fast mv={:?}", fast.mv);
+        assert!(fast.mv[0] < balanced.mv[0]);
+        Ok(())
     }
 }

@@ -35,4 +35,4 @@ pub use h264r_common::params::Profile;
 pub use h264r_decoder::Decoder;
 
 #[cfg(feature = "encoder")]
-pub use h264r_encoder::{Encoder, EncoderConfig as Config, Packet, RateControl};
+pub use h264r_encoder::{Encoder, EncoderConfig as Config, Packet, Preset, RateControl};
