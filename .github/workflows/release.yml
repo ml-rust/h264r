@@ -60,6 +60,18 @@ jobs:
         run: |
           set -euo pipefail
 
+          index_path() {
+            local lower
+            lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+            local len=${#lower}
+            case "$len" in
+              1) printf '1/%s' "$lower" ;;
+              2) printf '2/%s' "$lower" ;;
+              3) printf '3/%s/%s' "${lower:0:1}" "$lower" ;;
+              *) printf '%s/%s/%s' "${lower:0:2}" "${lower:2:2}" "$lower" ;;
+            esac
+          }
+
           is_published() {
             local code
             code=$(curl -sS -o /dev/null -w '%{http_code}' \
@@ -68,34 +80,45 @@ jobs:
             [[ "$code" == "200" ]]
           }
 
+          in_index() {
+            local path
+            path=$(index_path "$1")
+            curl -sf "https://index.crates.io/${path}" \
+              | jq -e --arg v "$2" 'select(.vers == $v)' > /dev/null 2>&1
+          }
+
+          wait_indexed() {
+            local crate="$1"
+            echo "Waiting for $crate@$VERSION in the crates.io index..."
+            for attempt in $(seq 1 60); do
+              if in_index "$crate" "$VERSION"; then
+                echo "$crate@$VERSION is in the index"
+                return 0
+              fi
+              if [[ "$attempt" == 60 ]]; then
+                echo "::error::Timed out waiting for $crate@$VERSION in crates.io index"
+                exit 1
+              fi
+              sleep 10
+            done
+          }
+
           publish_if_missing() {
             local crate="$1"
-            NEWLY_PUBLISHED=0
             if is_published "$crate" "$VERSION"; then
               echo "$crate $VERSION is already published; skipping."
               return 0
             fi
             cargo publish -p "$crate" --allow-dirty
-            NEWLY_PUBLISHED=1
           }
 
           publish_if_missing h264r-common
-          if [[ "$NEWLY_PUBLISHED" -eq 1 ]]; then
-            sleep 25
-          fi
+          wait_indexed h264r-common
 
-          PUBLISHED_MID=0
           publish_if_missing h264r-decoder
-          if [[ "$NEWLY_PUBLISHED" -eq 1 ]]; then
-            PUBLISHED_MID=1
-          fi
           publish_if_missing h264r-encoder
-          if [[ "$NEWLY_PUBLISHED" -eq 1 ]]; then
-            PUBLISHED_MID=1
-          fi
-          if [[ "$PUBLISHED_MID" -eq 1 ]]; then
-            sleep 25
-          fi
+          wait_indexed h264r-decoder
+          wait_indexed h264r-encoder
 
           publish_if_missing h264r
 

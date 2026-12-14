@@ -59,11 +59,18 @@ jobs:
             IS_FULL="false"
           fi
 
-          CRATE_VERSION=$(cargo metadata --no-deps --format-version=1 | jq -r '.packages[] | select(.name == "h264r") | .version')
-          if [[ "$CRATE_VERSION" != "$BASE" && "$CRATE_VERSION" != "$VERSION" ]]; then
-            echo "::error::Tag version '$VERSION' (base '$BASE') does not match h264r crate version '$CRATE_VERSION'."
-            exit 1
-          fi
+          METADATA=$(cargo metadata --no-deps --format-version=1)
+          for crate in h264r-common h264r-decoder h264r-encoder h264r; do
+            CRATE_VERSION=$(jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .version' <<< "$METADATA")
+            if [[ -z "$CRATE_VERSION" ]]; then
+              echo "::error::Workspace crate '$crate' not found in cargo metadata."
+              exit 1
+            fi
+            if [[ "$CRATE_VERSION" != "$BASE" && "$CRATE_VERSION" != "$VERSION" ]]; then
+              echo "::error::Tag version '$VERSION' (base '$BASE') does not match $crate crate version '$CRATE_VERSION'."
+              exit 1
+            fi
+          done
 
           bash scripts/ci/changelog_section.sh "$BASE" > /dev/null
 
