@@ -4,6 +4,18 @@ All notable changes to `h264r` are documented here.
 
 ## [Unreleased]
 
+## [0.2.0]
+
+### Breaking
+
+- `EncoderConfig` adds public `preset`, `keep_reconstructed`, and `fixed_frame_rate` fields, so struct literal construction must specify them or spread `EncoderConfig::default()`.
+
+### Added
+
+- `Preset::FastScreen` provides a faster screen-content preset with intra 16x16 prediction and shorter motion search.
+- `Encoder::last_reconstructed_frames` and `Encoder::reconstructed_frame` expose recent in-loop reconstructed frames when `keep_reconstructed` is enabled.
+- `EncoderConfig::fixed_frame_rate` configures the SPS VUI `fixed_frame_rate_flag` for fixed or variable frame rate streams.
+
 ## [0.1.0]
 
 Initial release of `h264r`, a deterministic H.264/AVC decoder and encoder library in safe Rust.
