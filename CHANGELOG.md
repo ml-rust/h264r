@@ -2,7 +2,29 @@
 
 All notable changes to `h264r` are documented here.
 
-## [Unreleased]
+## [0.2.1]
+
+### Added
+
+- The decoder reads every B macroblock type: 16x8, 8x16, and 8x8 partitions with all sub-block sizes, and direct 8x8 blocks. Ordinary `x264` MP4 files need these.
+- The decoder reads pictures made of several slices, including deblocking that stops at slice borders.
+
+### Changed
+
+- The decoder is faster, with the same output bytes. A noisy 1080p High profile test stream takes about 45% less time per picture.
+- The low-level `h264r-decoder` functions `mb::deblock_picture` and `dpb` reference list building take different arguments. The `h264r` crate keeps its API.
+
+### Fixed
+
+- Pictures leave the decoder in display order when the picture buffer is full.
+- The default picture buffer size follows the stream's level.
+- CAVLC B slices use motion prediction for both lists, weighted prediction, and full direct and skip prediction.
+- CAVLC inter blocks read the 8x8 transform.
+- CABAC P slices no longer swap the 4x8 and 4x4 sub-block shapes.
+- Reference lists that name one picture several times, as weighted prediction does, keep every entry.
+- Streams that skip frame numbers on purpose keep the right reference pictures.
+- Pictures cropped by a whole block or more, or from the left or top, no longer crash the decoder.
+- Streams with constrained intra prediction, PCM macroblocks, and default scaling matrices decode correctly.
 
 ## [0.2.0]
 
