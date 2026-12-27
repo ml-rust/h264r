@@ -58,7 +58,7 @@ Minimum Rust version: 1.95.
 
 | Path | Supported |
 | ---- | --------- |
-| Decoder | Progressive 4:2:0 8-bit, Constrained Baseline, Main, and High profiles, I/P/B slices, CAVLC and CABAC, Annex B and `avcC`, NV12/I420 output with color facts |
+| Decoder | Progressive 4:2:0 8-bit, Constrained Baseline, Main, and High profiles, I/P/B slices, one or more slices per picture, CAVLC and CABAC, Annex B and `avcC`, NV12/I420 output with color facts |
 | Encoder | Progressive 4:2:0 8-bit, High (default) and Constrained Baseline profiles, I/P/B frames with lookahead, CQP/CRF/ABR rate control, zero-copy borrowed frames, `avcC` generation |
 | Parity | Encoder output matches `ffmpeg` byte for byte across Constrained Baseline, Main, and High profiles (I/P and B frames, QP 0–51) |
 
@@ -68,7 +68,7 @@ Every unsupported format returns a typed error naming the field and value:
 
 - Interlaced video and MBAFF.
 - 4:2:2, 4:4:4, and >8-bit streams.
-- FMO / slice groups, data partitioning, SP/SI slices, and multi-slice pictures.
+- FMO / slice groups, data partitioning, SP/SI slices, and slices that arrive out of order.
 - Container muxing/demuxing (use [containr](https://github.com/ml-rust/containr)) and GPU paths (use [vidr](https://github.com/ml-rust/vidr)).
 
 ## Features

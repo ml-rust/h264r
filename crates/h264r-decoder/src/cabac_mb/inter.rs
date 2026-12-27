@@ -47,7 +47,7 @@ fn decode_sub_mb_type_p(cabac: &mut CabacDecoder<'_>) -> Result<u8> {
         Ok(0)
     } else if cabac.decode_decision(22)? == 0 {
         Ok(1)
-    } else if cabac.decode_decision(23)? == 0 {
+    } else if cabac.decode_decision(23)? != 0 {
         Ok(2)
     } else {
         Ok(3)

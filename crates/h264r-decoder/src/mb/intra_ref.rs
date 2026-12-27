@@ -10,19 +10,21 @@ use h264r_common::transform::dct4::{add_residual_4x4, inverse_4x4};
 use h264r_common::transform::hadamard::hadamard_2x2;
 use h264r_common::transform::quant::{dequant_4x4, dequant_chroma_dc_2x2};
 
-use super::PictureState;
+use super::{IntraNeighbors, PictureState};
+use crate::cabac_mb::{b4_avail_a, b4_avail_b};
 
 pub(crate) fn write_intra_chroma_pred(
     frame: &mut FrameBuf,
     mb_x: usize,
     mb_y: usize,
     chroma_mode: IntraChromaMode,
+    near: IntraNeighbors,
 ) {
     let c_stride = frame.c_stride();
     let cx = mb_x * 8;
     let cy = mb_y * 8;
 
-    let ref_u = gather_intra_chroma_ref(&frame.u, c_stride, cx, cy);
+    let ref_u = gather_intra_chroma_ref(&frame.u, c_stride, cx, cy, near);
     let mut pred_u = [0u8; 64];
     predict_chroma_8x8(chroma_mode, &ref_u, &mut pred_u, 8);
     for row in 0..8 {
@@ -30,7 +32,7 @@ pub(crate) fn write_intra_chroma_pred(
             .copy_from_slice(&pred_u[row * 8..row * 8 + 8]);
     }
 
-    let ref_v = gather_intra_chroma_ref(&frame.v, c_stride, cx, cy);
+    let ref_v = gather_intra_chroma_ref(&frame.v, c_stride, cx, cy, near);
     let mut pred_v = [0u8; 64];
     predict_chroma_8x8(chroma_mode, &ref_v, &mut pred_v, 8);
     for row in 0..8 {
@@ -102,29 +104,57 @@ pub(crate) fn recon_chroma_from_coeffs(
 }
 
 pub(crate) fn most_probable_mode(state: &PictureState, bx: usize, by: usize) -> u8 {
-    if bx == 0 || by == 0 {
+    let first = state.slice_first_mb;
+    let (Some(left), Some(top)) = (
+        b4_avail_a(state, bx, by, first),
+        b4_avail_b(state, bx, by, first),
+    ) else {
         return 2; // DC
+    };
+    if state.constrained_intra {
+        let left_mb = (by / 4) * state.mb_w + (bx - 1) / 4;
+        let top_mb = (by - 1) / 4 * state.mb_w + bx / 4;
+        if !state.mb_is_intra[left_mb] || !state.mb_is_intra[top_mb] {
+            return 2;
+        }
     }
-    let left = state.intra_4x4_mode[state.b4_idx(bx - 1, by)];
-    let top = state.intra_4x4_mode[state.b4_idx(bx, by - 1)];
-    left.min(top)
+    state.intra_4x4_mode[left].min(state.intra_4x4_mode[top])
+}
+
+/// Availability of the left, top, and top-left samples of a block inside a macroblock.
+fn block_neighbors(px: usize, py: usize, near: IntraNeighbors) -> (bool, bool, bool) {
+    let (inner_x, inner_y) = (!px.is_multiple_of(16), !py.is_multiple_of(16));
+    let left = inner_x || near.left;
+    let top = inner_y || near.top;
+    let top_left = match (inner_x, inner_y) {
+        (true, true) => true,
+        (true, false) => near.top,
+        (false, true) => near.left,
+        (false, false) => near.top_left,
+    };
+    (left, top, top_left)
 }
 
 pub(crate) fn gather_intra_4x4_ref(
     y: &[u8],
     stride: usize,
-    width: usize,
     px: usize,
     py: usize,
     blk_idx: usize,
+    near: IntraNeighbors,
 ) -> Intra4x4Ref {
-    let has_top = py > 0;
-    let has_left = px > 0;
+    let (has_left, has_top, has_top_left) = block_neighbors(px, py, near);
     let mut top = [128u8; 8];
     let mut left = [128u8; 4];
 
     if has_top {
-        let tr_avail = px + 4 < width && !matches!(blk_idx, 3 | 7 | 11 | 13 | 15);
+        let tr_avail = if !py.is_multiple_of(16) {
+            !matches!(blk_idx, 3 | 7 | 11 | 13 | 15)
+        } else if px % 16 == 12 {
+            near.top_right
+        } else {
+            true
+        };
         for (i, slot) in top.iter_mut().take(4).enumerate() {
             *slot = y[(py - 1) * stride + px + i];
         }
@@ -142,7 +172,7 @@ pub(crate) fn gather_intra_4x4_ref(
             *slot = y[(py + i) * stride + px - 1];
         }
     }
-    let top_left = if has_top && has_left {
+    let top_left = if has_top_left {
         y[(py - 1) * stride + px - 1]
     } else {
         128
@@ -159,20 +189,22 @@ pub(crate) fn gather_intra_4x4_ref(
 pub(crate) fn gather_intra_8x8_ref(
     y: &[u8],
     stride: usize,
-    width: usize,
     px: usize,
     py: usize,
+    near: IntraNeighbors,
 ) -> Intra8x8Ref {
-    let has_top = py > 0;
-    let has_left = px > 0;
-    let has_top_left = has_top && has_left;
+    let (has_left, has_top, has_top_left) = block_neighbors(px, py, near);
     let mut top = [128u8; 16];
     let mut left = [128u8; 8];
     if has_top {
         for (i, slot) in top.iter_mut().take(8).enumerate() {
             *slot = y[(py - 1) * stride + px + i];
         }
-        let tr_avail = px + 8 < width && !((px & 15) == 8 && (py & 15) == 8);
+        let tr_avail = if px.is_multiple_of(16) {
+            true
+        } else {
+            py.is_multiple_of(16) && near.top_right
+        };
         if tr_avail {
             for i in 0..8 {
                 top[8 + i] = y[(py - 1) * stride + px + 8 + i];
@@ -207,9 +239,9 @@ pub(crate) fn gather_intra_16x16_ref(
     stride: usize,
     px: usize,
     py: usize,
+    near: IntraNeighbors,
 ) -> Intra16x16Ref {
-    let has_top = py > 0;
-    let has_left = px > 0;
+    let (has_left, has_top, has_top_left) = (near.left, near.top, near.top_left);
     let mut top = [128u8; 16];
     let mut left = [128u8; 16];
     if has_top {
@@ -220,7 +252,7 @@ pub(crate) fn gather_intra_16x16_ref(
             *slot = y[(py + i) * stride + px - 1];
         }
     }
-    let top_left = if has_top && has_left {
+    let top_left = if has_top_left {
         y[(py - 1) * stride + px - 1]
     } else {
         128
@@ -239,9 +271,9 @@ pub(crate) fn gather_intra_chroma_ref(
     stride: usize,
     cx: usize,
     cy: usize,
+    near: IntraNeighbors,
 ) -> IntraChromaRef {
-    let has_top = cy > 0;
-    let has_left = cx > 0;
+    let (has_left, has_top, has_top_left) = (near.left, near.top, near.top_left);
     let mut top = [128u8; 8];
     let mut left = [128u8; 8];
     if has_top {
@@ -252,7 +284,7 @@ pub(crate) fn gather_intra_chroma_ref(
             *slot = c[(cy + i) * stride + cx - 1];
         }
     }
-    let top_left = if has_top && has_left {
+    let top_left = if has_top_left {
         c[(cy - 1) * stride + cx - 1]
     } else {
         128

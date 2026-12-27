@@ -1,6 +1,7 @@
 //! Stateful H.264/AVC decoder (`Decoder`) accepting Annex B or `avcC` length-prefixed packets.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use h264r_common::bits::BitReader;
 use h264r_common::error::{Error, Result};
@@ -21,11 +22,48 @@ use crate::slice::{SliceHeader, SliceType};
 /// Uses `BTreeMap` (never `HashMap`) for deterministic state ordering.
 #[derive(Debug)]
 pub struct Decoder {
-    sps_map: BTreeMap<u8, Sps>,
-    pps_map: BTreeMap<u8, Pps>,
+    sps_map: BTreeMap<u8, Arc<Sps>>,
+    pps_map: BTreeMap<u8, Arc<Pps>>,
     length_size: Option<u8>,
     dpb: Dpb,
     next_pts: i64,
+    current: Option<Box<CurrentPicture>>,
+}
+
+/// A picture whose slices are still arriving.
+struct CurrentPicture {
+    frame: FrameBuf,
+    state: PictureState,
+    sps: Arc<Sps>,
+    /// Header of the first slice.
+    header: SliceHeader,
+    /// Address of the first macroblock that no slice covers yet.
+    next_mb: usize,
+}
+
+impl std::fmt::Debug for CurrentPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CurrentPicture")
+            .field("header", &self.header)
+            .field("next_mb", &self.next_mb)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CurrentPicture {
+    /// Report whether `sh` belongs to this picture (Clause 7.4.1.2.4).
+    fn holds(&self, sps: &Arc<Sps>, sh: &SliceHeader) -> bool {
+        let first = &self.header;
+        sh.first_mb_in_slice != 0
+            && Arc::ptr_eq(&self.sps, sps)
+            && sh.frame_num == first.frame_num
+            && sh.is_idr == first.is_idr
+            && sh.idr_pic_id == first.idr_pic_id
+            && (sh.nal_ref_idc == 0) == (first.nal_ref_idc == 0)
+            && sh.pic_order_cnt_lsb == first.pic_order_cnt_lsb
+            && sh.delta_pic_order_cnt_bottom == first.delta_pic_order_cnt_bottom
+            && sh.delta_pic_order_cnt == first.delta_pic_order_cnt
+    }
 }
 
 impl Default for Decoder {
@@ -44,6 +82,7 @@ impl Decoder {
             length_size: None,
             dpb: Dpb::new(),
             next_pts: 0,
+            current: None,
         }
     }
 
@@ -81,8 +120,9 @@ impl Decoder {
         self.dpb.pop_output()
     }
 
-    /// Flush all buffered pictures in display order.
+    /// Flush all buffered pictures in display order. A picture with missing slices is dropped.
     pub fn flush(&mut self) {
+        self.current = None;
         self.dpb.flush_to_output();
     }
 
@@ -91,14 +131,17 @@ impl Decoder {
         match nal.header.nal_unit_type {
             NalUnitType::Sps => {
                 let sps = Sps::parse(&nal.rbsp)?;
-                self.sps_map.insert(sps.id, sps);
+                // Encoders repeat an unchanged SPS. Keeping the old one keeps the picture open.
+                if self.sps_map.get(&sps.id).is_none_or(|old| **old != sps) {
+                    self.sps_map.insert(sps.id, Arc::new(sps));
+                }
             }
             NalUnitType::Pps => {
                 // Peek sps_id first to pass SPS fallback for scaling lists.
                 let sps_id = peek_pps_sps_id(&nal.rbsp)?;
-                let sps = self.sps_map.get(&sps_id);
+                let sps = self.sps_map.get(&sps_id).map(Arc::as_ref);
                 let pps = Pps::parse(&nal.rbsp, sps)?;
-                self.pps_map.insert(pps.id, pps);
+                self.pps_map.insert(pps.id, Arc::new(pps));
             }
             NalUnitType::SliceDataPartitionA
             | NalUnitType::SliceDataPartitionB
@@ -127,82 +170,118 @@ impl Decoder {
 
     fn decode_slice(&mut self, nal: &NalUnit) -> Result<()> {
         let pps_id = peek_slice_pps_id(&nal.rbsp)?;
-        let pps = self
-            .pps_map
-            .get(&pps_id)
-            .ok_or(Error::MissingParameterSet {
-                kind: "PPS",
-                id: pps_id,
-            })?;
-        let sps = self
-            .sps_map
-            .get(&pps.sps_id)
-            .ok_or(Error::MissingParameterSet {
-                kind: "SPS",
-                id: pps.sps_id,
-            })?;
+        let missing = |kind, id| Error::MissingParameterSet { kind, id };
+        let pps = self.pps_map.get(&pps_id).cloned();
+        let pps = pps.ok_or(missing("PPS", pps_id))?;
+        let sps = self.sps_map.get(&pps.sps_id).cloned();
+        let sps = sps.ok_or(missing("SPS", pps.sps_id))?;
 
         let mut r = BitReader::new(&nal.rbsp);
-        let sh = SliceHeader::parse(&mut r, nal.header, sps, pps)?;
-        if sh.first_mb_in_slice > 0 {
+        let sh = SliceHeader::parse(&mut r, nal.header, &sps, &pps)?;
+        // An error below drops the picture, because its later slices build on this one.
+        let mut picture = match self.current.take() {
+            Some(open) if open.holds(&sps, &sh) => open,
+            Some(_) => {
+                return Err(Error::InvalidSyntax {
+                    field: "first_mb_in_slice",
+                    reason: "a new picture starts before the last one is complete",
+                });
+            }
+            None => self.begin_picture(&sps, &sh)?,
+        };
+        if sh.first_mb_in_slice as usize != picture.next_mb {
             return Err(Error::Unsupported {
                 feature: "first_mb_in_slice",
                 value: i64::from(sh.first_mb_in_slice),
-                reason: "multi-slice pictures are refused",
+                reason: "slices must arrive in order and without gaps",
             });
         }
+        picture.next_mb = self.decode_slice_data(r, &sps, &pps, &sh, &mut picture)?;
+        if picture.next_mb < picture.state.mb_w * picture.state.mb_h {
+            self.current = Some(picture);
+            return Ok(());
+        }
+        self.finish_picture(*picture)
+    }
 
-        let cur_poc = self.dpb.compute_poc(sps, &sh);
+    fn begin_picture(&mut self, sps: &Arc<Sps>, sh: &SliceHeader) -> Result<Box<CurrentPicture>> {
+        // Cropping can remove whole macroblocks, so the planes take the coded size.
+        let mut frame = FrameBuf::new(
+            sps.coded_width(),
+            sps.coded_height(),
+            sps.color_facts(),
+            self.next_pts,
+        )?;
+        frame.width = sps.display_width();
+        frame.height = sps.display_height();
+        self.next_pts += 1;
+        let (mb_w, mb_h) = (sps.width_in_mbs as usize, sps.height_in_mbs as usize);
+        let mut state = PictureState::new(mb_w, mb_h, sh.slice_qp_y);
+        self.dpb.fill_frame_num_gap(sps, sh);
+        state.cur_poc = self.dpb.compute_poc(sps, sh);
+        Ok(Box::new(CurrentPicture {
+            frame,
+            state,
+            sps: Arc::clone(sps),
+            header: sh.clone(),
+            next_mb: 0,
+        }))
+    }
+
+    /// Decode the macroblocks of one slice and return the address after the last one.
+    fn decode_slice_data(
+        &mut self,
+        mut r: BitReader<'_>,
+        sps: &Sps,
+        pps: &Pps,
+        sh: &SliceHeader,
+        picture: &mut CurrentPicture,
+    ) -> Result<usize> {
+        let cur_poc = picture.state.cur_poc;
         let ref_l0 = if matches!(sh.slice_type, SliceType::P | SliceType::B) {
-            self.dpb.build_ref_list_l0(sps, &sh, cur_poc)
+            self.dpb.build_ref_list_l0(sps, sh, cur_poc)
         } else {
             Vec::new()
         };
         let ref_l1 = if sh.slice_type == SliceType::B {
-            self.dpb.build_ref_list_l1(sps, &sh, cur_poc, &ref_l0)
+            self.dpb.build_ref_list_l1(sps, sh, cur_poc)
         } else {
             Vec::new()
         };
-
-        let mut frame = FrameBuf::new(
-            sps.display_width(),
-            sps.display_height(),
-            sps.color_facts(),
-            self.next_pts,
-        )?;
-        self.next_pts += 1;
-        let mut state = PictureState::new(
-            sps.width_in_mbs as usize,
-            sps.height_in_mbs as usize,
-            sh.slice_qp_y,
-        );
-        state.cur_poc = cur_poc;
-
-        if pps.entropy_coding_mode_flag {
-            // Byte-align before CABAC slice data (consumes cabac_alignment_one_bit padding).
-            r.align_to_byte("cabac_alignment_one_bit")?;
-            let bytes = r.remaining_aligned_bytes("cabac_slice_data")?;
-            let mut cabac = CabacDecoder::new(
-                bytes,
-                sh.slice_type.to_code() as u8,
-                sh.cabac_init_idc,
-                sh.slice_qp_y,
-            )?;
-            decode_cabac_slice(
-                &mut cabac, sps, pps, &sh, &self.dpb, &ref_l0, &ref_l1, &mut frame, &mut state,
-            )?;
-        } else {
-            decode_cavlc_slice(
-                &mut r, sps, pps, &sh, &self.dpb, &ref_l0, &ref_l1, &mut frame, &mut state,
-            )?;
+        let (frame, state) = (&mut picture.frame, &mut picture.state);
+        if !pps.entropy_coding_mode_flag {
+            return decode_cavlc_slice(
+                &mut r, sps, pps, sh, &self.dpb, &ref_l0, &ref_l1, frame, state,
+            );
         }
-        deblock_picture(&mut frame, &state, pps, &sh);
+        // Byte-align before CABAC slice data (consumes cabac_alignment_one_bit padding).
+        r.align_to_byte("cabac_alignment_one_bit")?;
+        let bytes = r.remaining_aligned_bytes("cabac_slice_data")?;
+        let mut cabac = CabacDecoder::new(
+            bytes,
+            sh.slice_type.to_code() as u8,
+            sh.cabac_init_idc,
+            sh.slice_qp_y,
+        )?;
+        decode_cabac_slice(
+            &mut cabac, sps, pps, sh, &self.dpb, &ref_l0, &ref_l1, frame, state,
+        )
+    }
 
+    fn finish_picture(&mut self, picture: CurrentPicture) -> Result<()> {
+        let CurrentPicture {
+            mut frame,
+            state,
+            sps,
+            header,
+            ..
+        } = picture;
+        deblock_picture(&mut frame, &state);
         let dpb_pic = DpbPicture {
             frame,
-            poc: cur_poc,
-            frame_num: sh.frame_num,
-            frame_num_wrap: sh.frame_num as i32,
+            poc: state.cur_poc,
+            frame_num: header.frame_num,
+            frame_num_wrap: header.frame_num as i32,
             ref_status: RefStatus::Unused,
             needed_for_output: true,
             mv_l0: state.mv_l0,
@@ -212,8 +291,7 @@ impl Decoder {
             ref_idx_l1: state.ref_idx_l1,
             ref_poc_l1: state.ref_poc_l1,
         };
-        self.dpb.insert_picture(sps, &sh, dpb_pic)?;
-        Ok(())
+        self.dpb.insert_picture(&sps, &header, dpb_pic)
     }
 }
 

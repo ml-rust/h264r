@@ -214,3 +214,74 @@ fn h264r_b_frames_match_ffmpeg_byte_for_byte() {
         }
     }
 }
+
+/// Encode a moving test picture with `x264`, or return `None` when `ffmpeg` lacks `libx264`.
+fn encode_with_x264(args: &[&str]) -> Option<Vec<u8>> {
+    let source = "testsrc2=s=176x144:r=25,noise=alls=6:allf=t:all_seed=7,\
+                  fade=t=in:st=0.4:d=0.5,format=yuv420p";
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", source])
+        .args(["-frames:v", "30", "-c:v", "libx264", "-threads", "1"])
+        .args(args)
+        .args(["-f", "h264", "-"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    if output.status.success() {
+        return Some(output.stdout);
+    }
+    let reason = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        reason.contains("Unknown encoder"),
+        "x264 refused {args:?}: {reason}"
+    );
+    None
+}
+
+#[test]
+fn x264_streams_match_ffmpeg_byte_for_byte() {
+    if !has_ffmpeg() {
+        eprintln!("skipping ffmpeg_oracle: ffmpeg not found on PATH");
+        return;
+    }
+    let slower = ["-preset", "slower"];
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("all partitions", &["-preset", "veryslow"], "ref=6"),
+        ("temporal direct", &slower, "direct=temporal:bframes=5"),
+        ("no 8x8 transform", &slower, "8x8dct=0:level=1.1"),
+        (
+            "no reordered references",
+            &slower,
+            "b-pyramid=none:weightp=0",
+        ),
+        ("open groups", &slower, "open-gop=1:keyint=12"),
+        (
+            "CAVLC",
+            &["-preset", "slower", "-coder", "vlc"],
+            "bframes=3",
+        ),
+        (
+            "CAVLC slices",
+            &["-preset", "slower", "-coder", "vlc"],
+            "slices=5:direct=temporal",
+        ),
+        ("short slices", &slower, "slice-max-mbs=17:deblock=2,2"),
+        ("constrained intra", &slower, "constrained-intra=1:slices=2"),
+        ("default scaling matrix", &slower, "cqm=jvt"),
+        ("Main", &["-profile:v", "main"], "slices=3"),
+        ("Baseline", &["-profile:v", "baseline"], "slices=3"),
+    ];
+    for (name, args, params) in cases {
+        let args = [args, &["-x264-params", params][..]].concat();
+        let Some(bitstream) = encode_with_x264(&args) else {
+            eprintln!("skipping x264 streams: ffmpeg has no libx264");
+            return;
+        };
+        let expected = decode_with_ffmpeg(&bitstream).unwrap();
+        assert!(!expected.is_empty(), "{name}: ffmpeg returned no pictures");
+        assert!(
+            decode_with_h264r(&bitstream) == expected,
+            "{name}: pictures differ from ffmpeg"
+        );
+    }
+}

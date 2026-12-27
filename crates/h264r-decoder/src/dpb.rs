@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use h264r_common::error::{Error, Result};
 use h264r_common::frame::FrameBuf;
 use h264r_common::params::Sps;
+use h264r_common::params::sps::CropRect;
 
 use crate::slice::{MmcoOp, RefPicListMod, SliceHeader};
 
@@ -55,9 +56,13 @@ pub struct Dpb {
     output_queue: VecDeque<FrameBuf>,
     max_dpb_size: usize,
     max_long_term_frame_idx: Option<u32>,
+    /// Cropping of the pictures in `pics`.
+    crop: CropRect,
     // POC type 0 state
     prev_poc_msb: i32,
     prev_poc_lsb: u32,
+    /// `frame_num` of the last reference picture (`PrevRefFrameNum`).
+    prev_ref_frame_num: u32,
     // POC type 1 & 2 state
     prev_frame_num: u32,
     prev_frame_num_offset: i32,
@@ -80,7 +85,6 @@ impl Dpb {
             self.prev_poc_lsb = 0;
             self.prev_frame_num = 0;
             self.prev_frame_num_offset = 0;
-            return 0;
         }
 
         match sps.pic_order_cnt_type {
@@ -186,21 +190,8 @@ impl Dpb {
                     .cmp(&self.pics[a].frame_num_wrap)
             });
         } else {
-            // B-slice L0: POC <= cur_poc descending, then POC > cur_poc ascending.
-            let mut past: Vec<usize> = short_refs
-                .iter()
-                .copied()
-                .filter(|&i| self.pics[i].poc <= cur_poc)
-                .collect();
-            let mut future: Vec<usize> = short_refs
-                .iter()
-                .copied()
-                .filter(|&i| self.pics[i].poc > cur_poc)
-                .collect();
-            past.sort_by(|&a, &b| self.pics[b].poc.cmp(&self.pics[a].poc));
-            future.sort_by(|&a, &b| self.pics[a].poc.cmp(&self.pics[b].poc));
-            short_refs = past;
-            short_refs.extend(future);
+            short_refs = self.initial_b_lists(cur_poc).0;
+            long_refs.clear();
         }
 
         long_refs.sort_by_key(|&i| match self.pics[i].ref_status {
@@ -210,61 +201,56 @@ impl Dpb {
 
         let mut list = short_refs;
         list.extend(long_refs);
-        self.apply_ref_list_mod(&mut list, sps, sh.frame_num, &sh.ref_pic_list_mod_l0);
-        list.truncate(usize::from(sh.num_ref_idx_l0_active));
+        let active = usize::from(sh.num_ref_idx_l0_active);
+        self.apply_ref_list_mod(
+            &mut list,
+            active,
+            sps,
+            sh.frame_num,
+            &sh.ref_pic_list_mod_l0,
+        );
         list
     }
 
-    /// Build `RefPicList1` (indices into `self.pics`) for a B slice.
-    pub fn build_ref_list_l1(
-        &mut self,
-        sps: &Sps,
-        sh: &SliceHeader,
-        cur_poc: i32,
-        l0: &[usize],
-    ) -> Vec<usize> {
-        self.update_frame_num_wrap(sps, sh.frame_num);
-        let short_refs: Vec<usize> = self
-            .pics
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.ref_status == RefStatus::ShortTerm)
-            .map(|(i, _)| i)
-            .collect();
-        let mut future: Vec<usize> = short_refs
-            .iter()
-            .copied()
-            .filter(|&i| self.pics[i].poc > cur_poc)
-            .collect();
-        let mut past: Vec<usize> = short_refs
-            .iter()
-            .copied()
-            .filter(|&i| self.pics[i].poc <= cur_poc)
-            .collect();
-        future.sort_by(|&a, &b| self.pics[a].poc.cmp(&self.pics[b].poc));
-        past.sort_by(|&a, &b| self.pics[b].poc.cmp(&self.pics[a].poc));
-
-        let mut long_refs: Vec<usize> = self
-            .pics
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| matches!(p.ref_status, RefStatus::LongTerm(_)))
-            .map(|(i, _)| i)
-            .collect();
-        long_refs.sort_by_key(|&i| match self.pics[i].ref_status {
+    /// Initial `RefPicList0` and `RefPicList1` of a B slice (Clause 8.2.4.2.3).
+    fn initial_b_lists(&self, cur_poc: i32) -> (Vec<usize>, Vec<usize>) {
+        let marked = |wanted: fn(RefStatus) -> bool| -> Vec<usize> {
+            let pics = self.pics.iter().enumerate();
+            pics.filter(|(_, p)| wanted(p.ref_status))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let (mut past, mut future): (Vec<usize>, Vec<usize>) =
+            marked(|status| status == RefStatus::ShortTerm)
+                .into_iter()
+                .partition(|&i| self.pics[i].poc <= cur_poc);
+        past.sort_by_key(|&i| std::cmp::Reverse(self.pics[i].poc));
+        future.sort_by_key(|&i| self.pics[i].poc);
+        let mut long = marked(|status| matches!(status, RefStatus::LongTerm(_)));
+        long.sort_by_key(|&i| match self.pics[i].ref_status {
             RefStatus::LongTerm(idx) => idx,
             _ => u32::MAX,
         });
-
-        let mut list = future;
-        list.extend(past);
-        list.extend(long_refs);
-
-        if list.len() > 1 && list == l0 {
-            list.swap(0, 1);
+        let l0: Vec<usize> = [&past[..], &future, &long].concat();
+        let mut l1: Vec<usize> = [&future[..], &past, &long].concat();
+        if l1.len() > 1 && l1 == l0 {
+            l1.swap(0, 1);
         }
-        self.apply_ref_list_mod(&mut list, sps, sh.frame_num, &sh.ref_pic_list_mod_l1);
-        list.truncate(usize::from(sh.num_ref_idx_l1_active));
+        (l0, l1)
+    }
+
+    /// Build `RefPicList1` (indices into `self.pics`) for a B slice.
+    pub fn build_ref_list_l1(&mut self, sps: &Sps, sh: &SliceHeader, cur_poc: i32) -> Vec<usize> {
+        self.update_frame_num_wrap(sps, sh.frame_num);
+        let mut list = self.initial_b_lists(cur_poc).1;
+        let active = usize::from(sh.num_ref_idx_l1_active);
+        self.apply_ref_list_mod(
+            &mut list,
+            active,
+            sps,
+            sh.frame_num,
+            &sh.ref_pic_list_mod_l1,
+        );
         list
     }
 
@@ -287,7 +273,7 @@ impl Dpb {
             .vui
             .as_ref()
             .and_then(|v| v.bitstream_restriction)
-            .map_or(max_refs.max(4), |(_, buf)| {
+            .map_or(max_dpb_frames(sps).max(max_refs), |(_, buf)| {
                 (buf as usize).clamp(max_refs, 16)
             });
 
@@ -314,48 +300,98 @@ impl Dpb {
             if !sh.mmco_ops.is_empty() {
                 self.apply_mmco(sps, sh, &mut pic)?;
             } else {
-                // Sliding window: evict oldest short-term reference if at capacity.
-                let ref_count = self
-                    .pics
-                    .iter()
-                    .filter(|p| p.ref_status != RefStatus::Unused)
-                    .count();
-                if ref_count >= max_refs
-                    && let Some(oldest) = self
-                        .pics
-                        .iter_mut()
-                        .filter(|p| p.ref_status == RefStatus::ShortTerm)
-                        .min_by_key(|p| p.frame_num_wrap)
-                {
-                    oldest.ref_status = RefStatus::Unused;
-                }
+                self.slide_window(max_refs);
                 pic.ref_status = RefStatus::ShortTerm;
             }
         } else {
             pic.ref_status = RefStatus::Unused;
         }
 
+        if sh.nal_ref_idc != 0 {
+            self.prev_ref_frame_num = pic.frame_num;
+        }
+        self.crop = sps.crop;
         self.pics.push(pic);
+        self.bump_full(sps);
+        Ok(())
+    }
 
+    /// Insert placeholder references for the frame numbers that the stream skips before `sh`
+    /// (Clause 8.2.5.2). Each one repeats the last reference picture and is never shown.
+    pub fn fill_frame_num_gap(&mut self, sps: &Sps, sh: &SliceHeader) {
+        let max_fn = sps.max_frame_num().max(1);
+        let ahead = (sh.frame_num + max_fn - self.prev_ref_frame_num % max_fn) % max_fn;
+        if sh.is_idr || !sps.gaps_in_frame_num_allowed || ahead < 2 {
+            return;
+        }
+        let previous = self.prev_ref_frame_num;
+        let Some(mut last) = self
+            .pics
+            .iter()
+            .rfind(|p| p.ref_status != RefStatus::Unused && p.frame_num == previous)
+            .cloned()
+        else {
+            return;
+        };
+        last.needed_for_output = false;
+        last.ref_status = RefStatus::ShortTerm;
+        let max_refs = usize::from(sps.max_num_ref_frames).max(1);
+        // Older placeholders leave the window again, so only the last ones matter.
+        let first = ahead.saturating_sub(max_refs as u32).max(1);
+        for step in first..ahead {
+            let frame_num = (previous + step) % max_fn;
+            self.update_frame_num_wrap(sps, frame_num);
+            self.slide_window(max_refs);
+            let mut placeholder = last.clone();
+            placeholder.frame_num = frame_num;
+            placeholder.frame_num_wrap = frame_num as i32;
+            self.prev_ref_frame_num = frame_num;
+            self.pics.push(placeholder);
+            self.bump_full(sps);
+        }
+    }
+
+    /// Release the oldest short-term reference when the reference window is full.
+    fn slide_window(&mut self, max_refs: usize) {
+        let references = self.pics.iter();
+        let count = references
+            .filter(|p| p.ref_status != RefStatus::Unused)
+            .count();
+        if count >= max_refs
+            && let Some(oldest) = self
+                .pics
+                .iter_mut()
+                .filter(|p| p.ref_status == RefStatus::ShortTerm)
+                .min_by_key(|p| p.frame_num_wrap)
+        {
+            oldest.ref_status = RefStatus::Unused;
+        }
+    }
+
+    /// Emit pictures until the buffer and the reorder depth are within their limits.
+    fn bump_full(&mut self, sps: &Sps) {
         // Bump oldest-POC pictures whenever DPB exceeds max_dpb_size or reorder depth.
         let max_reorder = sps
             .vui
             .as_ref()
             .and_then(|v| v.bitstream_restriction)
-            .map_or(if sps.pic_order_cnt_type == 2 { 0 } else { 4 }, |(r, _)| {
-                r as usize
-            });
-        while self.pics.iter().filter(|p| p.needed_for_output).count() > max_reorder
-            || self.pics.len() > self.max_dpb_size
-        {
-            if !self.bump_one() {
-                break;
+            .map_or(
+                if sps.pic_order_cnt_type == 2 {
+                    0
+                } else {
+                    self.max_dpb_size
+                },
+                |(r, _)| r as usize,
+            );
+        loop {
+            self.pics
+                .retain(|p| p.needed_for_output || p.ref_status != RefStatus::Unused);
+            let waiting = self.pics.iter().filter(|p| p.needed_for_output).count();
+            let full = self.pics.len() > self.max_dpb_size;
+            if (waiting <= max_reorder && !full) || !self.bump_one() {
+                return;
             }
         }
-
-        self.pics
-            .retain(|p| p.needed_for_output || p.ref_status != RefStatus::Unused);
-        Ok(())
     }
 
     /// Pop the next display-order frame, if available.
@@ -380,7 +416,9 @@ impl Dpb {
         if let Some(idx) = best {
             let p = &mut self.pics[idx];
             p.needed_for_output = false;
-            self.output_queue.push_back(p.frame.clone());
+            let mut frame = p.frame.clone();
+            frame.crop_origin(self.crop.left as usize, self.crop.top as usize);
+            self.output_queue.push_back(frame);
             true
         } else {
             false
@@ -403,12 +441,14 @@ impl Dpb {
     fn apply_ref_list_mod(
         &self,
         list: &mut Vec<usize>,
+        active: usize,
         sps: &Sps,
         cur_frame_num: u32,
         mods: &[RefPicListMod],
     ) {
         let max_fn = sps.max_frame_num() as i32;
         let mut pic_num_pred = cur_frame_num as i32;
+        list.truncate(active);
         for (ref_idx, &cmd) in mods.iter().enumerate() {
             let target = match cmd {
                 RefPicListMod::SubShortTerm(diff_m1) => {
@@ -439,11 +479,16 @@ impl Dpb {
                     .position(|pic| pic.ref_status == RefStatus::LongTerm(lt_idx)),
             };
             if let Some(dpb_idx) = target {
-                if let Some(existing) = list.iter().position(|&x| x == dpb_idx) {
-                    list.remove(existing);
-                }
+                // Only later copies leave the list. Earlier ones stay, since an encoder repeats a
+                // picture to give it several weights.
                 let insert_at = ref_idx.min(list.len());
                 list.insert(insert_at, dpb_idx);
+                let mut position = 0;
+                list.retain(|&entry| {
+                    position += 1;
+                    position <= insert_at + 1 || entry != dpb_idx
+                });
+                list.truncate(active);
             }
         }
     }
@@ -541,6 +586,27 @@ impl Dpb {
         }
         Ok(())
     }
+}
+
+/// Picture buffer size that the level allows (Table A-1, `MaxDpbFrames`).
+fn max_dpb_frames(sps: &Sps) -> usize {
+    let max_mbs = match sps.level_idc {
+        0..=10 => 396,
+        11 if sps.constraint_flags & 0x10 != 0 => 396,
+        11 => 900,
+        12..=20 => 2376,
+        21 => 4752,
+        22..=30 => 8100,
+        31 => 18_000,
+        32 => 20_480,
+        40 | 41 => 32_768,
+        42 => 34_816,
+        50 => 110_400,
+        51 | 52 => 184_320,
+        _ => 696_320,
+    };
+    let picture_mbs = sps.width_in_mbs.saturating_mul(sps.height_in_mbs).max(1);
+    (max_mbs / picture_mbs).clamp(1, 16) as usize
 }
 
 #[cfg(test)]

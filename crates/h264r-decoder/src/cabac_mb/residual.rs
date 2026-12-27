@@ -112,7 +112,6 @@ fn cbf_cond(
     same_mb: bool,
     val: bool,
     state: &PictureState,
-    con: bool,
     is_intra: bool,
 ) -> usize {
     if same_mb {
@@ -121,7 +120,6 @@ fn cbf_cond(
     match avail {
         None => usize::from(is_intra),
         Some(n) if state.mb_skip[n] => 0,
-        Some(n) if is_intra && con && !state.mb_is_intra[n] => 0,
         Some(n) if state.mb_is_pcm[n] => 1,
         Some(_) => usize::from(val),
     }
@@ -143,27 +141,13 @@ fn cbf_ctx_inc(
     let mb_addr = mb_y * state.mb_w + mb_x;
     let avail_a = mb_avail_a(mb_x, mb_addr, ctx.first_mb);
     let avail_b = mb_avail_b(mb_y, state.mb_w, mb_addr, ctx.first_mb);
-    let con = ctx.pps.constrained_intra_pred_flag;
 
     match cat {
         BlockCat::LumaDc16x16 => {
             let dc =
                 |n: usize| state.mb_is_intra[n] && !state.mb_is_i_nxn[n] && state.cbf_luma_dc[n];
-            cbf_cond(
-                avail_a,
-                false,
-                avail_a.is_some_and(dc),
-                state,
-                con,
-                is_intra,
-            ) + 2 * cbf_cond(
-                avail_b,
-                false,
-                avail_b.is_some_and(dc),
-                state,
-                con,
-                is_intra,
-            )
+            cbf_cond(avail_a, false, avail_a.is_some_and(dc), state, is_intra)
+                + 2 * cbf_cond(avail_b, false, avail_b.is_some_and(dc), state, is_intra)
         }
         BlockCat::ChromaDc => {
             let arr = if is_cr {
@@ -175,14 +159,14 @@ fn cbf_ctx_inc(
                 avail_a.is_some_and(|n| arr[n]),
                 avail_b.is_some_and(|n| arr[n]),
             );
-            cbf_cond(avail_a, false, va, state, con, is_intra)
-                + 2 * cbf_cond(avail_b, false, vb, state, con, is_intra)
+            cbf_cond(avail_a, false, va, state, is_intra)
+                + 2 * cbf_cond(avail_b, false, vb, state, is_intra)
         }
         BlockCat::LumaAc16x16 | BlockCat::Luma4x4 => {
             let na = bx > 0 && state.cbf_luma_ac[state.b4_idx(bx - 1, by)];
             let nb = by > 0 && state.cbf_luma_ac[state.b4_idx(bx, by - 1)];
-            cbf_cond(avail_a, (bx & 3) != 0, na, state, con, is_intra)
-                + 2 * cbf_cond(avail_b, (by & 3) != 0, nb, state, con, is_intra)
+            cbf_cond(avail_a, (bx & 3) != 0, na, state, is_intra)
+                + 2 * cbf_cond(avail_b, (by & 3) != 0, nb, state, is_intra)
         }
         BlockCat::ChromaAc => {
             let arr = if is_cr {
@@ -192,8 +176,8 @@ fn cbf_ctx_inc(
             };
             let na = bx > 0 && arr[state.bc_idx(bx - 1, by)];
             let nb = by > 0 && arr[state.bc_idx(bx, by - 1)];
-            cbf_cond(avail_a, (bx & 1) != 0, na, state, con, is_intra)
-                + 2 * cbf_cond(avail_b, (by & 1) != 0, nb, state, con, is_intra)
+            cbf_cond(avail_a, (bx & 1) != 0, na, state, is_intra)
+                + 2 * cbf_cond(avail_b, (by & 1) != 0, nb, state, is_intra)
         }
         BlockCat::Luma8x8 => 0,
     }
@@ -234,11 +218,11 @@ pub(super) fn decode_cabac_block(
     let mut saw_last = false;
     for i in 0..(max_coeffs - 1) {
         let sig_ctx = sig_base + if is_8x8 { SIG_8X8_CTX[i] } else { i };
-        if cabac.decode_decision(sig_ctx)? != 0 {
+        if cabac.decide(sig_ctx)? != 0 {
             sig_pos[sig_count] = i;
             sig_count += 1;
             let last_ctx = last_base + if is_8x8 { LAST_8X8_CTX[i] } else { i };
-            if cabac.decode_decision(last_ctx)? != 0 {
+            if cabac.decide(last_ctx)? != 0 {
                 saw_last = true;
                 break;
             }

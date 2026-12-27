@@ -11,7 +11,7 @@ use h264r_common::transform::quant::dequant_luma_dc_4x4;
 use crate::cabac::CabacDecoder;
 use crate::mb::{
     PictureState, gather_intra_4x4_ref, gather_intra_8x8_ref, gather_intra_16x16_ref,
-    write_intra_chroma_pred,
+    most_probable_mode, write_intra_chroma_pred,
 };
 
 use super::residual::{
@@ -19,7 +19,7 @@ use super::residual::{
     decode_chroma_residual_cabac, decode_luma_4x4_block, decode_luma_8x8_block, decode_qp_if_coded,
     decode_use_8x8,
 };
-use super::{CabacSliceCtx, b4_avail_a, b4_avail_b, decode_i16x16_suffix, mb_ctx_inc};
+use super::{CabacSliceCtx, decode_i16x16_suffix, mb_ctx_inc};
 
 pub(super) fn decode_i_mb_type_cabac(
     cabac: &mut CabacDecoder<'_>,
@@ -56,36 +56,13 @@ fn decode_intra_chroma_pred_mode(
     })
 }
 
-fn most_probable_mode_slice(
-    state: &PictureState,
-    ctx: &CabacSliceCtx<'_>,
-    bx: usize,
-    by: usize,
-) -> u8 {
-    let Some(a) = b4_avail_a(state, bx, by, ctx.first_mb) else {
-        return 2;
-    };
-    let Some(b) = b4_avail_b(state, bx, by, ctx.first_mb) else {
-        return 2;
-    };
-    if ctx.pps.constrained_intra_pred_flag {
-        let ma = (by / 4) * state.mb_w + (bx - 1) / 4;
-        let mb = (by - 1) / 4 * state.mb_w + bx / 4;
-        if !state.mb_is_intra[ma] || !state.mb_is_intra[mb] {
-            return 2;
-        }
-    }
-    state.intra_4x4_mode[a].min(state.intra_4x4_mode[b])
-}
-
 fn decode_intra_nxn_mode(
     cabac: &mut CabacDecoder<'_>,
     state: &PictureState,
-    ctx: &CabacSliceCtx<'_>,
     bx: usize,
     by: usize,
 ) -> Result<u8> {
-    let pred = most_probable_mode_slice(state, ctx, bx, by);
+    let pred = most_probable_mode(state, bx, by);
     if cabac.decode_decision(68)? != 0 {
         Ok(pred)
     } else {
@@ -124,7 +101,6 @@ fn copy_luma_block(dst: &mut FrameBuf, px: usize, py: usize, w: usize, src: &[u8
 
 fn decode_i_pcm_cabac(
     cabac: &mut CabacDecoder<'_>,
-    ctx: &mut CabacSliceCtx<'_>,
     mb_x: usize,
     mb_y: usize,
     frame: &mut FrameBuf,
@@ -140,7 +116,7 @@ fn decode_i_pcm_cabac(
         frame.v[off..off + 8].copy_from_slice(&raw[320 + row * 8..320 + row * 8 + 8]);
     }
 
-    ctx.cur_qp = 0;
+    // Deblocking uses QP 0. The next macroblock still predicts its QP from the last coded one.
     state.mb_qp[mb_addr] = 0;
     state.mb_is_intra[mb_addr] = true;
     state.mb_is_i_nxn[mb_addr] = false;
@@ -186,7 +162,7 @@ pub(crate) fn decode_i_mb_body(
     state: &mut PictureState,
 ) -> Result<()> {
     if mb_type == 25 {
-        return decode_i_pcm_cabac(cabac, ctx, mb_x, mb_y, frame, state);
+        return decode_i_pcm_cabac(cabac, mb_x, mb_y, frame, state);
     }
     let mb_addr = mb_y * state.mb_w + mb_x;
     state.mb_is_intra[mb_addr] = true;
@@ -222,7 +198,7 @@ fn decode_i_nxn_cabac(
     if use_8x8 {
         for (blk8, mode_slot) in modes_8x8.iter_mut().enumerate() {
             let (bx, by) = (mb_x * 4 + (blk8 & 1) * 2, mb_y * 4 + (blk8 >> 1) * 2);
-            let mode = decode_intra_nxn_mode(cabac, state, ctx, bx, by)?;
+            let mode = decode_intra_nxn_mode(cabac, state, bx, by)?;
             *mode_slot = mode;
             for dy in 0..2 {
                 for dx in 0..2 {
@@ -237,7 +213,7 @@ fn decode_i_nxn_cabac(
                 mb_x * 4 + usize::from(ox / 4),
                 mb_y * 4 + usize::from(oy / 4),
             );
-            let mode = decode_intra_nxn_mode(cabac, state, ctx, bx, by)?;
+            let mode = decode_intra_nxn_mode(cabac, state, bx, by)?;
             modes_4x4[blk_idx] = mode;
             let idx = state.b4_idx(bx, by);
             state.intra_4x4_mode[idx] = mode;
@@ -249,12 +225,13 @@ fn decode_i_nxn_cabac(
     let (cbp_luma, cbp_chroma) = decode_cbp_cabac(cabac, state, mb_x, mb_y, ctx.first_mb)?;
     decode_qp_if_coded(cabac, state, ctx, mb_addr, cbp_luma != 0 || cbp_chroma != 0)?;
 
+    let near = state.intra_neighbors(mb_x, mb_y);
     let y_stride = frame.y_stride();
     if use_8x8 {
         for (blk8, &mode_u8) in modes_8x8.iter().enumerate() {
             let (px, py) = (mb_x * 16 + (blk8 & 1) * 8, mb_y * 16 + (blk8 >> 1) * 8);
             let mode = Intra4x4Mode::from_u8(mode_u8).unwrap_or(Intra4x4Mode::Dc);
-            let ref8 = gather_intra_8x8_ref(&frame.y, y_stride, frame.coded_width, px, py);
+            let ref8 = gather_intra_8x8_ref(&frame.y, y_stride, px, py, near);
             let mut pred = [0u8; 64];
             predict_8x8(mode, &ref8, &mut pred, 8);
             copy_luma_block(frame, px, py, 8, &pred);
@@ -274,7 +251,7 @@ fn decode_i_nxn_cabac(
         for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
             let (px, py) = (mb_x * 16 + usize::from(ox), mb_y * 16 + usize::from(oy));
             let mode = Intra4x4Mode::from_u8(modes_4x4[blk_idx]).unwrap_or(Intra4x4Mode::Dc);
-            let ref4 = gather_intra_4x4_ref(&frame.y, y_stride, frame.coded_width, px, py, blk_idx);
+            let ref4 = gather_intra_4x4_ref(&frame.y, y_stride, px, py, blk_idx, near);
             let mut pred = [0u8; 16];
             predict_4x4(mode, &ref4, &mut pred, 4);
             copy_luma_block(frame, px, py, 4, &pred);
@@ -293,7 +270,7 @@ fn decode_i_nxn_cabac(
         }
     }
 
-    write_intra_chroma_pred(frame, mb_x, mb_y, chroma_mode);
+    write_intra_chroma_pred(frame, mb_x, mb_y, chroma_mode, near);
     decode_chroma_residual_cabac(cabac, ctx, mb_x, mb_y, cbp_chroma, true, frame, state)
 }
 
@@ -320,7 +297,8 @@ fn decode_i_16x16_cabac(
     state.intra_chroma_mode[mb_addr] = chroma_mode as u8;
     decode_qp_if_coded(cabac, state, ctx, mb_addr, true)?;
 
-    let ref16 = gather_intra_16x16_ref(&frame.y, frame.y_stride(), mb_x * 16, mb_y * 16);
+    let near = state.intra_neighbors(mb_x, mb_y);
+    let ref16 = gather_intra_16x16_ref(&frame.y, frame.y_stride(), mb_x * 16, mb_y * 16, near);
     let mut pred16 = [0u8; 256];
     predict_16x16(pred_mode, &ref16, &mut pred16, 16);
     copy_luma_block(frame, mb_x * 16, mb_y * 16, 16, &pred16);
@@ -389,6 +367,6 @@ fn decode_i_16x16_cabac(
         }
     }
 
-    write_intra_chroma_pred(frame, mb_x, mb_y, chroma_mode);
+    write_intra_chroma_pred(frame, mb_x, mb_y, chroma_mode, near);
     decode_chroma_residual_cabac(cabac, ctx, mb_x, mb_y, cbp_chroma, true, frame, state)
 }

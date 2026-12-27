@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod b_motion;
 pub mod cabac;
 pub mod cabac_b;
 pub mod cabac_mb;

@@ -13,13 +13,15 @@ use h264r_common::transform::dct8::{add_residual_8x8, inverse_8x8};
 use h264r_common::transform::hadamard::inverse_hadamard_4x4;
 use h264r_common::transform::quant::{dequant_4x4, dequant_8x8, dequant_luma_dc_4x4};
 
+use crate::b_motion::mc_direct_mb;
+use crate::cabac_mb::CabacSliceCtx;
 use crate::cavlc::decode_cavlc_block;
 use crate::dpb::Dpb;
 use crate::slice::{SliceHeader, SliceType};
 
 use super::PictureState;
 use super::cavlc_inter::{decode_b_mb_cavlc, decode_p_mb_cavlc};
-use super::inter_mc::decode_skip_mb;
+use super::inter_mc::decode_p_skip_mb;
 use super::intra_ref::{
     gather_intra_4x4_ref, gather_intra_8x8_ref, gather_intra_16x16_ref, most_probable_mode,
     recon_chroma_from_coeffs, write_intra_chroma_pred,
@@ -31,6 +33,8 @@ pub(super) fn apply_qp_delta(cur_qp: &mut u8, qp_delta: i32) {
 }
 
 /// Decode all macroblocks of a CAVLC slice into `frame` and `state`.
+///
+/// Returns the address of the first macroblock after the slice.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_cavlc_slice(
     r: &mut BitReader<'_>,
@@ -42,11 +46,12 @@ pub fn decode_cavlc_slice(
     ref_l1: &[usize],
     frame: &mut FrameBuf,
     state: &mut PictureState,
-) -> Result<()> {
+) -> Result<usize> {
     let total_mbs = state.mb_w * state.mb_h;
-    let mut mb_addr = sh.first_mb_in_slice as usize;
-    let mut cur_qp = sh.slice_qp_y;
-    let scaling = pps.scaling_lists.as_ref().unwrap_or(&sps.scaling_lists);
+    let mut ctx = CabacSliceCtx::new(sps, pps, sh, dpb, ref_l0, ref_l1, state.cur_poc);
+    let scaling = ctx.scaling;
+    let mut mb_addr = ctx.first_mb;
+    state.begin_slice(pps, sh);
 
     while mb_addr < total_mbs {
         if matches!(sh.slice_type, SliceType::P | SliceType::B) {
@@ -59,7 +64,13 @@ pub fn decode_cavlc_slice(
                 });
             }
             for _ in 0..skip_run {
-                decode_skip_mb(mb_addr, pps, sh, dpb, ref_l0, ref_l1, cur_qp, frame, state)?;
+                let (mb_x, mb_y) = (mb_addr % state.mb_w, mb_addr / state.mb_w);
+                if sh.slice_type == SliceType::P {
+                    decode_p_skip_mb(&ctx, mb_x, mb_y, frame, state)?;
+                } else {
+                    state.mb_qp[mb_addr] = ctx.cur_qp;
+                    mc_direct_mb(&ctx, mb_x, mb_y, frame, state)?;
+                }
                 mb_addr += 1;
             }
             if mb_addr >= total_mbs || !r.more_rbsp_data() {
@@ -80,7 +91,7 @@ pub fn decode_cavlc_slice(
                     mb_x,
                     mb_y,
                     mb_type,
-                    &mut cur_qp,
+                    &mut ctx.cur_qp,
                     frame,
                     state,
                 )?;
@@ -94,7 +105,7 @@ pub fn decode_cavlc_slice(
                         mb_x,
                         mb_y,
                         mb_type - 5,
-                        &mut cur_qp,
+                        &mut ctx.cur_qp,
                         frame,
                         state,
                     )?;
@@ -109,7 +120,7 @@ pub fn decode_cavlc_slice(
                         mb_x,
                         mb_y,
                         mb_type,
-                        &mut cur_qp,
+                        &mut ctx.cur_qp,
                         frame,
                         state,
                     )?;
@@ -124,26 +135,12 @@ pub fn decode_cavlc_slice(
                         mb_x,
                         mb_y,
                         mb_type - 23,
-                        &mut cur_qp,
+                        &mut ctx.cur_qp,
                         frame,
                         state,
                     )?;
                 } else {
-                    decode_b_mb_cavlc(
-                        r,
-                        pps,
-                        sh,
-                        scaling,
-                        dpb,
-                        ref_l0,
-                        ref_l1,
-                        mb_x,
-                        mb_y,
-                        mb_type,
-                        &mut cur_qp,
-                        frame,
-                        state,
-                    )?;
+                    decode_b_mb_cavlc(r, &mut ctx, mb_x, mb_y, mb_type, frame, state)?;
                 }
             }
         }
@@ -154,7 +151,7 @@ pub fn decode_cavlc_slice(
         }
     }
 
-    Ok(())
+    Ok(mb_addr)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -203,6 +200,13 @@ fn decode_i_mb_cavlc(
                 state.deblock_info[idx].is_intra = true;
             }
         }
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let bc = state.bc_idx(mb_x * 2 + dx, mb_y * 2 + dy);
+                state.nz_cb[bc] = 16;
+                state.nz_cr[bc] = 16;
+            }
+        }
         return Ok(());
     }
 
@@ -215,6 +219,7 @@ fn decode_i_mb_cavlc(
     }
 
     let y_stride = frame.y_stride();
+    let near = state.intra_neighbors(mb_x, mb_y);
 
     if mb_type == 0 {
         // Intra_4x4 or Intra_8x8 (High profile).
@@ -223,6 +228,7 @@ fn decode_i_mb_cavlc(
         } else {
             false
         };
+        state.mb_transform_8x8[mb_addr] = use_8x8;
 
         let mut modes_4x4 = [2u8; 16];
         let mut modes_8x8 = [2u8; 4];
@@ -296,7 +302,7 @@ fn decode_i_mb_cavlc(
                 let px = mb_x * 16 + ox;
                 let py = mb_y * 16 + oy;
                 let mode = Intra4x4Mode::from_u8(mode_u8).unwrap_or(Intra4x4Mode::Dc);
-                let ref8 = gather_intra_8x8_ref(&frame.y, y_stride, frame.coded_width, px, py);
+                let ref8 = gather_intra_8x8_ref(&frame.y, y_stride, px, py, near);
                 let mut pred_blk = [0u8; 64];
                 predict_8x8(mode, &ref8, &mut pred_blk, 8);
                 for row in 0..8 {
@@ -304,23 +310,8 @@ fn decode_i_mb_cavlc(
                         .copy_from_slice(&pred_blk[row * 8..row * 8 + 8]);
                 }
                 if (cbp_luma & (1 << blk8)) != 0 {
-                    let mut coeffs8 = [0i32; 64];
-                    for sub in 0..4usize {
-                        let sub_bx = mb_x * 4 + (blk8 & 1) * 2 + (sub & 1);
-                        let sub_by = mb_y * 4 + (blk8 >> 1) * 2 + (sub >> 1);
-                        let nc = state.luma_nc(sub_bx, sub_by);
-                        let mut sub_c = [0i32; 16];
-                        let tc = decode_cavlc_block(r, nc, 16, &mut sub_c)?;
-                        let idx = state.b4_idx(sub_bx, sub_by);
-                        state.nz_luma[idx] = tc;
-                        state.deblock_info[idx].has_nz_coeff = tc > 0;
-                        for (k, &v) in sub_c.iter().enumerate() {
-                            coeffs8[usize::from(ZIGZAG_8X8[k * 4 + sub])] = v;
-                        }
-                    }
-                    let dq = dequant_8x8(&coeffs8, *cur_qp, &scaling.scaling_8x8[0]);
-                    let res = inverse_8x8(&dq);
-                    add_residual_8x8(&mut frame.y[py * y_stride + px..], y_stride, &res);
+                    let scale = &scaling.scaling_8x8[0];
+                    decode_luma_8x8_cavlc(r, mb_x, mb_y, blk8, *cur_qp, scale, frame, state)?;
                 }
             }
         } else {
@@ -330,8 +321,7 @@ fn decode_i_mb_cavlc(
                 let bx = mb_x * 4 + usize::from(ox / 4);
                 let by = mb_y * 4 + usize::from(oy / 4);
                 let mode = Intra4x4Mode::from_u8(modes_4x4[blk_idx]).unwrap_or(Intra4x4Mode::Dc);
-                let ref4 =
-                    gather_intra_4x4_ref(&frame.y, y_stride, frame.coded_width, px, py, blk_idx);
+                let ref4 = gather_intra_4x4_ref(&frame.y, y_stride, px, py, blk_idx, near);
                 let mut pred_blk = [0u8; 16];
                 predict_4x4(mode, &ref4, &mut pred_blk, 4);
                 for row in 0..4 {
@@ -393,7 +383,7 @@ fn decode_i_mb_cavlc(
         state.mb_qp[mb_addr] = *cur_qp;
 
         // Predict 16x16 luma.
-        let ref16 = gather_intra_16x16_ref(&frame.y, y_stride, mb_x * 16, mb_y * 16);
+        let ref16 = gather_intra_16x16_ref(&frame.y, y_stride, mb_x * 16, mb_y * 16, near);
         let mut pred16 = [0u8; 256];
         predict_16x16(pred_mode, &ref16, &mut pred16, 16);
         for row in 0..16 {
@@ -464,6 +454,47 @@ fn decode_i_mb_cavlc(
     Ok(())
 }
 
+/// Read one 8x8 luma block, which CAVLC codes as four interleaved 4x4 blocks, and add it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_luma_8x8_cavlc(
+    r: &mut BitReader<'_>,
+    mb_x: usize,
+    mb_y: usize,
+    blk8: usize,
+    qp: u8,
+    scale: &[u8; 64],
+    frame: &mut FrameBuf,
+    state: &mut PictureState,
+) -> Result<()> {
+    let (ox, oy) = ((blk8 & 1) * 8, (blk8 >> 1) * 8);
+    let (bx, by) = (mb_x * 4 + ox / 4, mb_y * 4 + oy / 4);
+    let mut coeffs = [0i32; 64];
+    let mut coded = false;
+    for sub in 0..4usize {
+        let (sub_x, sub_y) = (bx + (sub & 1), by + (sub >> 1));
+        let nc = state.luma_nc(sub_x, sub_y);
+        let mut scan = [0i32; 16];
+        let tc = decode_cavlc_block(r, nc, 16, &mut scan)?;
+        let idx = state.b4_idx(sub_x, sub_y);
+        state.nz_luma[idx] = tc;
+        coded |= tc > 0;
+        for (k, &v) in scan.iter().enumerate() {
+            coeffs[usize::from(ZIGZAG_8X8[k * 4 + sub])] = v;
+        }
+    }
+    for sub in 0..4usize {
+        let idx = state.b4_idx(bx + (sub & 1), by + (sub >> 1));
+        state.deblock_info[idx].has_nz_coeff = coded;
+    }
+    if coded {
+        let residual = inverse_8x8(&dequant_8x8(&coeffs, qp, scale));
+        let y_stride = frame.y_stride();
+        let start = (mb_y * 16 + oy) * y_stride + mb_x * 16 + ox;
+        add_residual_8x8(&mut frame.y[start..], y_stride, &residual);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reconstruct_intra_chroma_cavlc(
     r: &mut BitReader<'_>,
@@ -477,7 +508,13 @@ fn reconstruct_intra_chroma_cavlc(
     frame: &mut FrameBuf,
     state: &mut PictureState,
 ) -> Result<()> {
-    write_intra_chroma_pred(frame, mb_x, mb_y, chroma_mode);
+    write_intra_chroma_pred(
+        frame,
+        mb_x,
+        mb_y,
+        chroma_mode,
+        state.intra_neighbors(mb_x, mb_y),
+    );
     decode_chroma_residual_cavlc(
         r, pps, scaling, mb_x, mb_y, cbp_chroma, luma_qp, true, frame, state,
     )

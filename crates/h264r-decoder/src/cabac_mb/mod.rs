@@ -14,12 +14,13 @@ use h264r_common::tables::scan::BLOCK_4X4_INDEX;
 
 use crate::cabac::CabacDecoder;
 use crate::dpb::Dpb;
-use crate::mb::{PictureState, decode_skip_mb};
+use crate::mb::{PictureState, decode_p_skip_mb};
 use crate::slice::{SliceHeader, SliceType};
 
 use inter::decode_p_or_i_mb_cabac;
 use intra::decode_i_mb_type_cabac;
 
+/// Per-slice data that macroblock decoding reads. CAVLC B slices use it too.
 pub(crate) struct CabacSliceCtx<'a> {
     pub(crate) pps: &'a Pps,
     pub(crate) sh: &'a SliceHeader,
@@ -33,7 +34,34 @@ pub(crate) struct CabacSliceCtx<'a> {
     pub(crate) direct_8x8_inference_flag: bool,
 }
 
+impl<'a> CabacSliceCtx<'a> {
+    pub(crate) fn new(
+        sps: &'a Sps,
+        pps: &'a Pps,
+        sh: &'a SliceHeader,
+        dpb: &'a Dpb,
+        ref_l0: &'a [usize],
+        ref_l1: &'a [usize],
+        cur_poc: i32,
+    ) -> Self {
+        Self {
+            pps,
+            sh,
+            scaling: pps.scaling_lists.as_ref().unwrap_or(&sps.scaling_lists),
+            dpb,
+            ref_l0,
+            ref_l1,
+            first_mb: sh.first_mb_in_slice as usize,
+            cur_qp: sh.slice_qp_y,
+            cur_poc,
+            direct_8x8_inference_flag: sps.direct_8x8_inference_flag,
+        }
+    }
+}
+
 /// Decode all macroblocks of a CABAC I, P, or B slice into `frame` and `state`.
+///
+/// Returns the address of the first macroblock after the slice.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_cabac_slice(
     cabac: &mut CabacDecoder<'_>,
@@ -45,21 +73,11 @@ pub fn decode_cabac_slice(
     ref_l1: &[usize],
     frame: &mut FrameBuf,
     state: &mut PictureState,
-) -> Result<()> {
+) -> Result<usize> {
     let total_mbs = state.mb_w * state.mb_h;
-    let first_mb = sh.first_mb_in_slice as usize;
-    let mut ctx = CabacSliceCtx {
-        pps,
-        sh,
-        scaling: pps.scaling_lists.as_ref().unwrap_or(&sps.scaling_lists),
-        dpb,
-        ref_l0,
-        ref_l1,
-        first_mb,
-        cur_qp: sh.slice_qp_y,
-        cur_poc: state.cur_poc,
-        direct_8x8_inference_flag: sps.direct_8x8_inference_flag,
-    };
+    let mut ctx = CabacSliceCtx::new(sps, pps, sh, dpb, ref_l0, ref_l1, state.cur_poc);
+    let first_mb = ctx.first_mb;
+    state.begin_slice(pps, sh);
     state.prev_qp_delta_nz = false;
     if sh.slice_type == SliceType::B {
         return crate::cabac_b::decode_b_slice_cabac(cabac, &mut ctx, frame, state);
@@ -77,17 +95,7 @@ pub fn decode_cabac_slice(
         if sh.slice_type == SliceType::P {
             let ctx_idx = 11 + mb_ctx_inc(state, mb_x, mb_y, first_mb, |n| !state.mb_skip[n]);
             if cabac.decode_decision(ctx_idx)? != 0 {
-                decode_skip_mb(
-                    mb_addr,
-                    ctx.pps,
-                    ctx.sh,
-                    dpb,
-                    ref_l0,
-                    &[],
-                    ctx.cur_qp,
-                    frame,
-                    state,
-                )?;
+                decode_p_skip_mb(&ctx, mb_x, mb_y, frame, state)?;
             } else {
                 decode_p_or_i_mb_cabac(cabac, &mut ctx, mb_x, mb_y, frame, state)?;
             }
@@ -100,7 +108,7 @@ pub fn decode_cabac_slice(
             break;
         }
     }
-    Ok(())
+    Ok(mb_addr)
 }
 
 #[inline]

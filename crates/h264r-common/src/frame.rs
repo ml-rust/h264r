@@ -406,6 +406,27 @@ impl FrameBuf {
         Ok(buf)
     }
 
+    /// Move the sample at (`left`, `top`) to the plane origin, for streams that crop there.
+    ///
+    /// Both offsets are even luma sample counts, as 4:2:0 cropping requires.
+    pub fn crop_origin(&mut self, left: usize, top: usize) {
+        if left == 0 && top == 0 {
+            return;
+        }
+        let stride = self.coded_width;
+        let planes = [
+            (&mut self.y, stride, left, top),
+            (&mut self.u, stride / 2, left / 2, top / 2),
+            (&mut self.v, stride / 2, left / 2, top / 2),
+        ];
+        for (plane, stride, left, top) in planes {
+            let start = top.saturating_mul(stride).saturating_add(left);
+            if start < plane.len() {
+                plane.copy_within(start.., 0);
+            }
+        }
+    }
+
     /// Luma row stride in bytes.
     #[must_use]
     pub const fn y_stride(&self) -> usize {

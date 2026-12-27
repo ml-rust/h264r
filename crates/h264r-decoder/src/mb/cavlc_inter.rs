@@ -1,20 +1,21 @@
 use h264r_common::bits::BitReader;
 use h264r_common::error::{Error, Result};
 use h264r_common::frame::FrameBuf;
-use h264r_common::inter::{avg_pred, mc_chroma, mc_luma};
 use h264r_common::params::{Pps, ScalingLists};
 use h264r_common::tables::cavlc::CBP_INTER_420;
 use h264r_common::tables::scan::{BLOCK_4X4_XY, ZIGZAG_4X4};
 use h264r_common::transform::dct4::{add_residual_4x4, inverse_4x4};
 use h264r_common::transform::quant::dequant_4x4;
 
+use crate::b_motion::{MotionBits, decode_b_motion, mc_direct_mb};
+use crate::cabac_mb::CabacSliceCtx;
 use crate::cavlc::decode_cavlc_block;
 use crate::dpb::Dpb;
 use crate::slice::SliceHeader;
 
 use super::PictureState;
-use super::cavlc::{apply_qp_delta, decode_chroma_residual_cavlc};
-use super::inter_mc::{decode_skip_mb, mc_p_partition};
+use super::cavlc::{apply_qp_delta, decode_chroma_residual_cavlc, decode_luma_8x8_cavlc};
+use super::inter_mc::mc_p_partition;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_inter_residual_cavlc(
@@ -23,6 +24,7 @@ pub(super) fn decode_inter_residual_cavlc(
     scaling: &ScalingLists,
     mb_x: usize,
     mb_y: usize,
+    no_sub_lt_8x8: bool,
     cur_qp: &mut u8,
     frame: &mut FrameBuf,
     state: &mut PictureState,
@@ -36,16 +38,28 @@ pub(super) fn decode_inter_residual_cavlc(
     let cbp_luma = cbp & 0x0F;
     let cbp_chroma = cbp >> 4;
 
+    let use_8x8 = cbp_luma != 0
+        && pps.transform_8x8_mode_flag
+        && no_sub_lt_8x8
+        && r.read_bit("transform_size_8x8_flag")?;
+    state.mb_transform_8x8[mb_y * state.mb_w + mb_x] = use_8x8;
+
     if cbp_luma != 0 || cbp_chroma != 0 {
         let qp_delta = r.read_se("mb_qp_delta")?;
         apply_qp_delta(cur_qp, qp_delta);
     }
     state.mb_qp[mb_y * state.mb_w + mb_x] = *cur_qp;
 
+    if use_8x8 {
+        let scale = &scaling.scaling_8x8[1];
+        for blk8 in (0..4).filter(|blk8| cbp_luma & (1 << blk8) != 0) {
+            decode_luma_8x8_cavlc(r, mb_x, mb_y, blk8, *cur_qp, scale, frame, state)?;
+        }
+    }
     let y_stride = frame.y_stride();
     for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
         let blk8 = blk_idx / 4;
-        if (cbp_luma & (1 << blk8)) != 0 {
+        if !use_8x8 && (cbp_luma & (1 << blk8)) != 0 {
             let px = mb_x * 16 + usize::from(ox);
             let py = mb_y * 16 + usize::from(oy);
             let bx = mb_x * 4 + usize::from(ox / 4);
@@ -192,204 +206,35 @@ pub(super) fn decode_p_mb_cavlc(
         }
     }
 
-    decode_inter_residual_cavlc(r, pps, scaling, mb_x, mb_y, cur_qp, frame, state)
+    let whole = sub_mb_types == [0; 4];
+    decode_inter_residual_cavlc(r, pps, scaling, mb_x, mb_y, whole, cur_qp, frame, state)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_b_mb_cavlc(
     r: &mut BitReader<'_>,
-    pps: &Pps,
-    sh: &SliceHeader,
-    scaling: &ScalingLists,
-    dpb: &Dpb,
-    ref_l0: &[usize],
-    ref_l1: &[usize],
+    ctx: &mut CabacSliceCtx<'_>,
     mb_x: usize,
     mb_y: usize,
     mb_type: u32,
-    cur_qp: &mut u8,
     frame: &mut FrameBuf,
     state: &mut PictureState,
 ) -> Result<()> {
-    // B_Direct_16x16 (mb_type == 0) uses skip-like direct prediction + optional residual.
-    if mb_type == 0 {
-        decode_skip_mb(
-            mb_y * state.mb_w + mb_x,
-            pps,
-            sh,
-            dpb,
-            ref_l0,
-            ref_l1,
-            *cur_qp,
-            frame,
-            state,
-        )?;
-        return decode_inter_residual_cavlc(r, pps, scaling, mb_x, mb_y, cur_qp, frame, state);
-    }
-
-    // B_L0_16x16 (1), B_L1_16x16 (2), B_Bi_16x16 (3): map cleanly onto L0/L1 MC + residual.
-    let use_l0 = matches!(mb_type, 1 | 3);
-    let use_l1 = matches!(mb_type, 2 | 3);
-    if !use_l0 && !use_l1 {
-        return Err(Error::Unsupported {
-            feature: "b_mb_type",
-            value: i64::from(mb_type),
-            reason: "sub-partitioned B macroblock type not yet wired in CAVLC path",
-        });
-    }
-    let ref0_i = if use_l0 && sh.num_ref_idx_l0_active > 1 {
-        r.read_te(u32::from(sh.num_ref_idx_l0_active - 1), "ref_idx_l0")? as usize
+    let no_sub_lt_8x8 = if mb_type == 0 {
+        mc_direct_mb(ctx, mb_x, mb_y, frame, state)?;
+        ctx.direct_8x8_inference_flag
     } else {
-        0
+        let bits = &mut MotionBits::Cavlc(r);
+        decode_b_motion(bits, ctx, mb_x, mb_y, mb_type, frame, state)?
     };
-    let ref1_i = if use_l1 && sh.num_ref_idx_l1_active > 1 {
-        r.read_te(u32::from(sh.num_ref_idx_l1_active - 1), "ref_idx_l1")? as usize
-    } else {
-        0
-    };
-    let mv0 = if use_l0 {
-        let dx = r.read_se("mvd_l0_x")? as i16;
-        let dy = r.read_se("mvd_l0_y")? as i16;
-        let mvp = state.mvp_16x16(mb_x, mb_y, ref0_i as i8);
-        [mvp[0].wrapping_add(dx), mvp[1].wrapping_add(dy)]
-    } else {
-        [0, 0]
-    };
-    let mv1 = if use_l1 {
-        let dx = r.read_se("mvd_l1_x")? as i16;
-        let dy = r.read_se("mvd_l1_y")? as i16;
-        [dx, dy]
-    } else {
-        [0, 0]
-    };
-
-    let mut py0 = [0u8; 256];
-    let mut pu0 = [0u8; 64];
-    let mut pv0 = [0u8; 64];
-    let mut py1 = [0u8; 256];
-    let mut pu1 = [0u8; 64];
-    let mut pv1 = [0u8; 64];
-
-    if use_l0 {
-        let dpb_idx = *ref_l0.get(ref0_i).ok_or(Error::InvalidValue {
-            field: "ref_idx_l0",
-            value: ref0_i as i64,
-            reason: "out of RefPicList0 bounds",
-        })?;
-        let rp = dpb.get(dpb_idx).ok_or(Error::InvalidState {
-            operation: "decode_b_mb",
-            reason: "missing L0 reference",
-        })?;
-        mc_luma(
-            &rp.frame.y,
-            rp.frame.y_stride(),
-            rp.frame.coded_width,
-            rp.frame.coded_height,
-            (mb_x * 16) as i32 * 4 + i32::from(mv0[0]),
-            (mb_y * 16) as i32 * 4 + i32::from(mv0[1]),
-            16,
-            16,
-            &mut py0,
-            16,
-        );
-        mc_chroma(
-            &rp.frame.u,
-            rp.frame.c_stride(),
-            rp.frame.coded_width / 2,
-            rp.frame.coded_height / 2,
-            (mb_x * 8) as i32 * 8 + i32::from(mv0[0]),
-            (mb_y * 8) as i32 * 8 + i32::from(mv0[1]),
-            8,
-            8,
-            &mut pu0,
-            8,
-        );
-        mc_chroma(
-            &rp.frame.v,
-            rp.frame.c_stride(),
-            rp.frame.coded_width / 2,
-            rp.frame.coded_height / 2,
-            (mb_x * 8) as i32 * 8 + i32::from(mv0[0]),
-            (mb_y * 8) as i32 * 8 + i32::from(mv0[1]),
-            8,
-            8,
-            &mut pv0,
-            8,
-        );
-    }
-    if use_l1 {
-        let dpb_idx = *ref_l1.get(ref1_i).ok_or(Error::InvalidValue {
-            field: "ref_idx_l1",
-            value: ref1_i as i64,
-            reason: "out of RefPicList1 bounds",
-        })?;
-        let rp = dpb.get(dpb_idx).ok_or(Error::InvalidState {
-            operation: "decode_b_mb",
-            reason: "missing L1 reference",
-        })?;
-        mc_luma(
-            &rp.frame.y,
-            rp.frame.y_stride(),
-            rp.frame.coded_width,
-            rp.frame.coded_height,
-            (mb_x * 16) as i32 * 4 + i32::from(mv1[0]),
-            (mb_y * 16) as i32 * 4 + i32::from(mv1[1]),
-            16,
-            16,
-            &mut py1,
-            16,
-        );
-        mc_chroma(
-            &rp.frame.u,
-            rp.frame.c_stride(),
-            rp.frame.coded_width / 2,
-            rp.frame.coded_height / 2,
-            (mb_x * 8) as i32 * 8 + i32::from(mv1[0]),
-            (mb_y * 8) as i32 * 8 + i32::from(mv1[1]),
-            8,
-            8,
-            &mut pu1,
-            8,
-        );
-        mc_chroma(
-            &rp.frame.v,
-            rp.frame.c_stride(),
-            rp.frame.coded_width / 2,
-            rp.frame.coded_height / 2,
-            (mb_x * 8) as i32 * 8 + i32::from(mv1[0]),
-            (mb_y * 8) as i32 * 8 + i32::from(mv1[1]),
-            8,
-            8,
-            &mut pv1,
-            8,
-        );
-    }
-
-    let (fy, fu, fv) = match (use_l0, use_l1) {
-        (true, true) => {
-            let mut ay = [0u8; 256];
-            let mut au = [0u8; 64];
-            let mut av = [0u8; 64];
-            avg_pred(&py0, 16, &py1, 16, 16, 16, &mut ay, 16);
-            avg_pred(&pu0, 8, &pu1, 8, 8, 8, &mut au, 8);
-            avg_pred(&pv0, 8, &pv1, 8, 8, 8, &mut av, 8);
-            (ay, au, av)
-        }
-        (true, false) => (py0, pu0, pv0),
-        _ => (py1, pu1, pv1),
-    };
-
-    let y_stride = frame.y_stride();
-    let c_stride = frame.c_stride();
-    for row in 0..16 {
-        let off = (mb_y * 16 + row) * y_stride + mb_x * 16;
-        frame.y[off..off + 16].copy_from_slice(&fy[row * 16..row * 16 + 16]);
-    }
-    for row in 0..8 {
-        let off = (mb_y * 8 + row) * c_stride + mb_x * 8;
-        frame.u[off..off + 8].copy_from_slice(&fu[row * 8..row * 8 + 8]);
-        frame.v[off..off + 8].copy_from_slice(&fv[row * 8..row * 8 + 8]);
-    }
-
-    decode_inter_residual_cavlc(r, pps, scaling, mb_x, mb_y, cur_qp, frame, state)
+    decode_inter_residual_cavlc(
+        r,
+        ctx.pps,
+        ctx.scaling,
+        mb_x,
+        mb_y,
+        no_sub_lt_8x8,
+        &mut ctx.cur_qp,
+        frame,
+        state,
+    )
 }
