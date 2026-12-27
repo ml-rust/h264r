@@ -144,7 +144,10 @@ impl Pps {
             transform_8x8_mode_flag = r.read_bit("transform_8x8_mode_flag")?;
             let pic_scaling_matrix_present = r.read_bit("pic_scaling_matrix_present_flag")?;
             if pic_scaling_matrix_present {
-                let sps_lists = sps.map(|s| &s.scaling_lists);
+                // Without SPS lists the fallback is the default matrix, not the flat one.
+                let sps_lists = sps
+                    .filter(|s| s.scaling_matrix_present)
+                    .map(|s| &s.scaling_lists);
                 scaling_lists = Some(parse_scaling_lists(
                     &mut r,
                     transform_8x8_mode_flag,

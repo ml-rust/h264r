@@ -358,7 +358,7 @@ impl Sps {
             if left.saturating_add(right) >= coded_w || top.saturating_add(bottom) >= coded_h {
                 return Err(Error::InvalidValue {
                     field: "frame_crop",
-                    value: i64::from(left + right + top + bottom),
+                    value: i64::from(left) + i64::from(right) + i64::from(top) + i64::from(bottom),
                     reason: "crop exceeds coded frame dimensions",
                 });
             }
