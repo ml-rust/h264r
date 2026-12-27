@@ -2,6 +2,7 @@
 
 pub mod chroma;
 pub mod luma;
+mod patch;
 pub mod weight;
 
 pub use chroma::mc_chroma;

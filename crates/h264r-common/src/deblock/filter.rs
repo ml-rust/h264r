@@ -1,20 +1,20 @@
 //! Luma and chroma deblocking edge filters (ITU-T H.264 Clause 8.7.2.2–8.7.2.4).
 
 /// Table 8-16 `alpha` threshold indexed by `indexA` (0..=51).
-const ALPHA_TABLE: [i32; 52] = [
+pub(super) const ALPHA_TABLE: [i32; 52] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20,
     22, 25, 28, 32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203, 226,
     255, 255,
 ];
 
 /// Table 8-16 `beta` threshold indexed by `indexB` (0..=51).
-const BETA_TABLE: [i32; 52] = [
+pub(super) const BETA_TABLE: [i32; 52] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8,
     9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
 ];
 
 /// Table 8-17 `tC0` clipping values indexed by `[indexA][bS - 1]` for `bS` in 1..=3.
-const TC0_TABLE: [[i32; 3]; 52] = [
+pub(super) const TC0_TABLE: [[i32; 3]; 52] = [
     [0, 0, 0],
     [0, 0, 0],
     [0, 0, 0],

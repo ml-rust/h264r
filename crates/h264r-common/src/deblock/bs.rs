@@ -15,6 +15,7 @@ pub struct BlockDeblockInfo {
 
 /// Compute H.264 Clause 8.7.2.1 boundary strength `bS` in `0..=4` between adjacent 4x4 blocks `p` and `q`.
 #[must_use]
+#[inline]
 pub fn compute_bs(p: &BlockDeblockInfo, q: &BlockDeblockInfo, is_mb_edge: bool) -> u8 {
     if p.is_intra || q.is_intra {
         return if is_mb_edge { 4 } else { 3 };

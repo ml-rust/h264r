@@ -9,11 +9,12 @@ use h264r_common::tables::cabac::{
 #[derive(Debug, Clone)]
 pub struct CabacDecoder<'a> {
     data: &'a [u8],
+    /// Next byte to read. It runs on past the end, where all bits are zero.
     byte_pos: usize,
-    bit_buf: u32,
-    bits_left: u8,
+    /// `codIOffset`, followed by `ahead` bits of the slice data.
+    window: u64,
+    ahead: u32,
     cod_i_range: u32,
-    cod_i_offset: u32,
     /// Active 460 context models.
     pub ctx: [CabacCtx; NUM_CABAC_CONTEXTS],
 }
@@ -26,73 +27,79 @@ impl<'a> CabacDecoder<'a> {
                 field: "cabac_init",
             });
         }
-        let first_9 = ((u32::from(data[0]) << 1) | u32::from(data[1] >> 7)) & 0x1FF;
-        let bit_buf = u32::from(data[1] & 0x7F);
         Ok(Self {
             data,
             byte_pos: 2,
-            bit_buf,
-            bits_left: 7,
+            window: u64::from(u16::from_be_bytes([data[0], data[1]])),
+            ahead: 7,
             cod_i_range: 510,
-            cod_i_offset: first_9,
             ctx: init_cabac_contexts(slice_type, cabac_init_idc, slice_qp),
         })
     }
 
+    /// Have at least the 8 bits ahead that one bin can use.
     #[inline]
-    fn read_bit(&mut self) -> u32 {
-        if self.bits_left == 0 {
-            if let Some(&b) = self.data.get(self.byte_pos) {
-                self.byte_pos += 1;
-                self.bit_buf = u32::from(b);
-                self.bits_left = 8;
-            } else {
-                return 0;
-            }
+    fn refill(&mut self) {
+        const STEP: usize = 5;
+        if self.ahead >= 8 {
+            return;
         }
-        self.bits_left -= 1;
-        (self.bit_buf >> self.bits_left) & 1
+        let rest = self.data.get(self.byte_pos..).unwrap_or_default();
+        let next = match rest.first_chunk::<8>() {
+            Some(bytes) => u64::from_be_bytes(*bytes) >> (64 - 8 * STEP),
+            None => (0..STEP).fold(0, |bits, at| {
+                (bits << 8) | u64::from(rest.get(at).copied().unwrap_or(0))
+            }),
+        };
+        self.window = (self.window << (8 * STEP)) | next;
+        self.ahead += 8 * STEP as u32;
+        self.byte_pos += STEP;
     }
 
     /// Decode a regular context-modeled bin (`DecodeDecision`, Clause 9.3.3.2.1).
     pub fn decode_decision(&mut self, ctx_idx: usize) -> Result<u8> {
-        let state_entry = self.ctx.get_mut(ctx_idx).ok_or(Error::InvalidValue {
+        self.decide(ctx_idx)
+    }
+
+    /// [`Self::decode_decision`] for the loops that run once per coefficient.
+    #[inline(always)]
+    pub(crate) fn decide(&mut self, ctx_idx: usize) -> Result<u8> {
+        self.refill();
+        let entry = self.ctx.get_mut(ctx_idx).ok_or(Error::InvalidValue {
             field: "cabac_ctx_idx",
             value: ctx_idx as i64,
             reason: "exceeds 459",
         })?;
-        let q_range_idx = ((self.cod_i_range >> 6) & 3) as usize;
-        let range_lps = u32::from(RANGE_TAB_LPS[usize::from(state_entry.state)][q_range_idx]);
-        self.cod_i_range -= range_lps;
-
-        let bin_val = if self.cod_i_offset >= self.cod_i_range {
-            let val = 1 - state_entry.mps;
-            self.cod_i_offset -= self.cod_i_range;
-            self.cod_i_range = range_lps;
-            if state_entry.state == 0 {
-                state_entry.mps = 1 - state_entry.mps;
-            }
-            state_entry.state = TRANS_IDX_LPS[usize::from(state_entry.state)];
-            val
+        let state = usize::from(entry.state & 63);
+        let range_lps = u32::from(RANGE_TAB_LPS[state][((self.cod_i_range >> 6) & 3) as usize]);
+        let range_mps = self.cod_i_range - range_lps;
+        let limit = u64::from(range_mps) << self.ahead;
+        // Renormalize (Clause 9.3.3.2.2) by `shift`, so that the range has 9 bits again.
+        let (bin, range, shift) = if self.window < limit {
+            entry.state = TRANS_IDX_MPS[state];
+            (entry.mps, range_mps, u32::from(range_mps < 256))
         } else {
-            let val = state_entry.mps;
-            state_entry.state = TRANS_IDX_MPS[usize::from(state_entry.state)];
-            val
+            self.window -= limit;
+            let bin = 1 - entry.mps;
+            if state == 0 {
+                entry.mps = bin;
+            }
+            entry.state = TRANS_IDX_LPS[state];
+            (bin, range_lps, range_lps.leading_zeros() - 23)
         };
-
-        // Renormalize (Clause 9.3.3.2.2).
-        while self.cod_i_range < 256 {
-            self.cod_i_range <<= 1;
-            self.cod_i_offset = (self.cod_i_offset << 1) | self.read_bit();
-        }
-        Ok(bin_val)
+        self.cod_i_range = range << shift;
+        self.ahead -= shift;
+        Ok(bin)
     }
 
     /// Decode an equiprobable bypass bin (`DecodeBypass`, Clause 9.3.3.2.3).
+    #[inline]
     pub fn decode_bypass(&mut self) -> u8 {
-        self.cod_i_offset = (self.cod_i_offset << 1) | self.read_bit();
-        if self.cod_i_offset >= self.cod_i_range {
-            self.cod_i_offset -= self.cod_i_range;
+        self.refill();
+        self.ahead -= 1;
+        let limit = u64::from(self.cod_i_range) << self.ahead;
+        if self.window >= limit {
+            self.window -= limit;
             1
         } else {
             0
@@ -101,14 +108,14 @@ impl<'a> CabacDecoder<'a> {
 
     /// Decode the `end_of_slice_flag` / I_PCM termination bin (Clause 9.3.3.2.4).
     pub fn decode_terminate(&mut self) -> u8 {
-        self.cod_i_range = self.cod_i_range.saturating_sub(2);
-        if self.cod_i_offset >= self.cod_i_range {
+        self.refill();
+        self.cod_i_range -= 2;
+        if self.window >= u64::from(self.cod_i_range) << self.ahead {
             1
         } else {
-            while self.cod_i_range < 256 {
-                self.cod_i_range <<= 1;
-                self.cod_i_offset = (self.cod_i_offset << 1) | self.read_bit();
-            }
+            let shift = u32::from(self.cod_i_range < 256);
+            self.cod_i_range <<= shift;
+            self.ahead -= shift;
             0
         }
     }
@@ -210,9 +217,13 @@ impl<'a> CabacDecoder<'a> {
 
     /// Decode unsigned UEG0 (`k = 0`, `uCoff = 14`, e.g. `coeff_abs_level_minus1`, Clause 9.3.2.3).
     pub fn decode_ueg3(&mut self, ctx_bin0: usize, ctx_bin_gt0: usize) -> Result<u32> {
-        let prefix = self.decode_tu(14, |bin| if bin == 0 { ctx_bin0 } else { ctx_bin_gt0 })?;
-        if prefix < 14 {
-            return Ok(prefix);
+        if self.decide(ctx_bin0)? == 0 {
+            return Ok(0);
+        }
+        for prefix in 1..14 {
+            if self.decide(ctx_bin_gt0)? == 0 {
+                return Ok(prefix);
+            }
         }
         self.decode_eg_bypass(14, 0, "coeff_abs_level_minus1")
     }
@@ -229,15 +240,17 @@ impl<'a> CabacDecoder<'a> {
 
     /// Align to the next byte boundary (`pcm_alignment_zero_bit`) and read `count` raw PCM bytes.
     pub fn read_pcm_bytes(&mut self, count: usize, field: &'static str) -> Result<&'a [u8]> {
-        self.bits_left = 0;
-        self.bit_buf = 0;
-        let end = self
-            .byte_pos
+        // Give back the whole bytes that were read ahead.
+        let start = (self.byte_pos - self.ahead as usize / 8).min(self.data.len());
+        self.window = 0;
+        self.ahead = 0;
+        self.byte_pos = start;
+        let end = start
             .checked_add(count)
             .ok_or(Error::UnexpectedEof { field })?;
         let slice = self
             .data
-            .get(self.byte_pos..end)
+            .get(start..end)
             .ok_or(Error::UnexpectedEof { field })?;
         self.byte_pos = end;
         Ok(slice)
@@ -245,8 +258,6 @@ impl<'a> CabacDecoder<'a> {
 
     /// Re-initialize the arithmetic decoding engine after an `I_PCM` macroblock (Clause 9.3.1.2).
     pub fn reinit_after_pcm(&mut self) -> Result<()> {
-        self.bits_left = 0;
-        self.bit_buf = 0;
         let b0 = *self.data.get(self.byte_pos).ok_or(Error::UnexpectedEof {
             field: "cabac_reinit_pcm",
         })?;
@@ -259,9 +270,151 @@ impl<'a> CabacDecoder<'a> {
             })?;
         self.byte_pos += 2;
         self.cod_i_range = 510;
-        self.cod_i_offset = ((u32::from(b0) << 1) | u32::from(b1 >> 7)) & 0x1FF;
-        self.bit_buf = u32::from(b1 & 0x7F);
-        self.bits_left = 7;
+        self.window = u64::from(u16::from_be_bytes([b0, b1]));
+        self.ahead = 7;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The engine as the standard writes it: one bit at a time.
+    struct BitEngine<'a> {
+        data: &'a [u8],
+        bit_pos: usize,
+        range: u32,
+        offset: u32,
+        ctx: [CabacCtx; NUM_CABAC_CONTEXTS],
+    }
+
+    impl BitEngine<'_> {
+        fn start(&mut self) {
+            self.range = 510;
+            self.offset = 0;
+            for _ in 0..9 {
+                self.offset = (self.offset << 1) | self.read_bit();
+            }
+        }
+
+        fn read_bit(&mut self) -> u32 {
+            let byte = self.data.get(self.bit_pos / 8).copied().unwrap_or(0);
+            let bit = byte >> (7 - self.bit_pos % 8) & 1;
+            self.bit_pos += 1;
+            u32::from(bit)
+        }
+
+        fn renormalize(&mut self) {
+            while self.range < 256 {
+                self.range <<= 1;
+                self.offset = (self.offset << 1) | self.read_bit();
+            }
+        }
+
+        fn decision(&mut self, ctx_idx: usize) -> u8 {
+            let entry = &mut self.ctx[ctx_idx];
+            let lps = RANGE_TAB_LPS[usize::from(entry.state)][(self.range >> 6 & 3) as usize];
+            self.range -= u32::from(lps);
+            let bin = if self.offset >= self.range {
+                self.offset -= self.range;
+                self.range = u32::from(lps);
+                let bin = 1 - entry.mps;
+                if entry.state == 0 {
+                    entry.mps = bin;
+                }
+                entry.state = TRANS_IDX_LPS[usize::from(entry.state)];
+                bin
+            } else {
+                entry.state = TRANS_IDX_MPS[usize::from(entry.state)];
+                entry.mps
+            };
+            self.renormalize();
+            bin
+        }
+
+        fn bypass(&mut self) -> u8 {
+            self.offset = (self.offset << 1) | self.read_bit();
+            if self.offset >= self.range {
+                self.offset -= self.range;
+                1
+            } else {
+                0
+            }
+        }
+
+        fn terminate(&mut self) -> u8 {
+            self.range -= 2;
+            if self.offset >= self.range {
+                return 1;
+            }
+            self.renormalize();
+            0
+        }
+    }
+
+    #[test]
+    fn equals_an_engine_that_reads_single_bits() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state >> 16
+        };
+        for len in (2..40).chain([500, 3000]) {
+            // A first byte above 0xfd is no valid start.
+            let mut data: Vec<u8> = (0..len).map(|_| random() as u8).collect();
+            data[0] &= 0x7f;
+            let qp = (random() % 52) as u8;
+            let mut fast = CabacDecoder::new(&data, 0, 0, qp).unwrap();
+            let mut slow = BitEngine {
+                data: &data,
+                bit_pos: 0,
+                range: 0,
+                offset: 0,
+                ctx: fast.ctx,
+            };
+            slow.start();
+            for step in 0..len * 12 {
+                match random() % 16 {
+                    0..3 => assert_eq!(fast.decode_bypass(), slow.bypass(), "{len} {step}"),
+                    3 => {
+                        let end = slow.terminate();
+                        assert_eq!(fast.decode_terminate(), end, "{len} {step}");
+                        if end == 0 {
+                            continue;
+                        }
+                        // Raw samples follow at the next byte, then a new start.
+                        let count = (random() % 5) as usize;
+                        let from = slow.bit_pos.div_ceil(8);
+                        let raw = data.get(from..from + count);
+                        if raw.is_none() || data.len() < from + count + 2 {
+                            break;
+                        }
+                        assert_eq!(fast.read_pcm_bytes(count, "pcm").ok(), raw);
+                        fast.reinit_after_pcm().unwrap();
+                        slow.bit_pos = (from + count) * 8;
+                        slow.start();
+                        if slow.offset >= 510 {
+                            break;
+                        }
+                    }
+                    _ => {
+                        let ctx = random() as usize % NUM_CABAC_CONTEXTS;
+                        let bin = slow.decision(ctx);
+                        assert_eq!(fast.decode_decision(ctx).unwrap(), bin, "{len} {step}");
+                    }
+                }
+            }
+            assert!(fast.ctx == slow.ctx);
+        }
+    }
+
+    #[test]
+    fn a_bad_context_number_is_an_error() {
+        let mut decoder = CabacDecoder::new(&[0, 0, 0], 0, 0, 26).unwrap();
+        assert!(decoder.decode_decision(NUM_CABAC_CONTEXTS).is_err());
     }
 }

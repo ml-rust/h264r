@@ -21,10 +21,10 @@ pub fn avg_pred(
     dst_stride: usize,
 ) {
     for r in 0..bh {
-        for c in 0..bw {
-            let a = u16::from(p0[r * p0_stride + c]);
-            let b = u16::from(p1[r * p1_stride + c]);
-            dst[r * dst_stride + c] = ((a + b + 1) >> 1) as u8;
+        let a = &p0[r * p0_stride..][..bw];
+        let b = &p1[r * p1_stride..][..bw];
+        for ((out, &a), &b) in dst[r * dst_stride..][..bw].iter_mut().zip(a).zip(b) {
+            *out = ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
         }
     }
 }
@@ -43,14 +43,10 @@ pub fn apply_uni_weight(
     let shift = u32::from(log2_wd);
     let round = if log2_wd >= 1 { 1i32 << (shift - 1) } else { 0 };
     for r in 0..bh {
-        for c in 0..bw {
-            let p = i32::from(pred[r * pred_stride + c]);
-            let val = if log2_wd >= 1 {
-                ((w.weight * p + round) >> shift) + w.offset
-            } else {
-                w.weight * p + w.offset
-            };
-            dst[r * dst_stride + c] = val.clamp(0, 255) as u8;
+        let row = &pred[r * pred_stride..][..bw];
+        for (out, &p) in dst[r * dst_stride..][..bw].iter_mut().zip(row) {
+            let val = ((w.weight * i32::from(p) + round) >> shift) + w.offset;
+            *out = val.clamp(0, 255) as u8;
         }
     }
 }
@@ -73,12 +69,17 @@ pub fn apply_bi_weight(
     let shift = u32::from(log2_wd) + 1;
     let round = 1i32 << u32::from(log2_wd);
     let off = (w0.offset + w1.offset + 1) >> 1;
+    if off == 0 && w0.weight == round && w1.weight == round {
+        // Equal weights that add up to one.
+        avg_pred(p0, p0_stride, p1, p1_stride, bw, bh, dst, dst_stride);
+        return;
+    }
     for r in 0..bh {
-        for c in 0..bw {
-            let a = i32::from(p0[r * p0_stride + c]);
-            let b = i32::from(p1[r * p1_stride + c]);
-            let val = ((w0.weight * a + w1.weight * b + round) >> shift) + off;
-            dst[r * dst_stride + c] = val.clamp(0, 255) as u8;
+        let a = &p0[r * p0_stride..][..bw];
+        let b = &p1[r * p1_stride..][..bw];
+        for ((out, &a), &b) in dst[r * dst_stride..][..bw].iter_mut().zip(a).zip(b) {
+            let sum = w0.weight * i32::from(a) + w1.weight * i32::from(b);
+            *out = (((sum + round) >> shift) + off).clamp(0, 255) as u8;
         }
     }
 }
@@ -118,4 +119,41 @@ pub fn implicit_weights(poc_cur: i32, poc_0: i32, poc_1: i32) -> (WeightParam, W
             offset: 0,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weights_equal_the_formulas_for_every_sample() {
+        let p0: Vec<u8> = (0..16 * 9).map(|at| (at * 73 % 256) as u8).collect();
+        let p1: Vec<u8> = (0..16 * 9).map(|at| (at * 151 % 256) as u8).collect();
+        let param = |weight, offset| WeightParam { weight, offset };
+        for log2_wd in 0..=7u8 {
+            let one = 1 << log2_wd;
+            for (w0, w1) in [
+                (param(one, 0), param(one, 0)),
+                (param(one, 1), param(one, -1)),
+                (param(one, 3), param(one, 4)),
+                (param(-64, 0), param(127, -128)),
+                (param(40, 127), param(24, 9)),
+            ] {
+                let mut bi = vec![0; 16 * 9];
+                let mut uni = bi.clone();
+                apply_bi_weight(&p0, 16, &p1, 16, 11, 9, log2_wd, w0, w1, &mut bi, 16);
+                apply_uni_weight(&p0, 16, 11, 9, log2_wd, w0, &mut uni, 16);
+                for at in (0..16 * 9).filter(|at| at % 16 < 11) {
+                    let (a, b) = (i32::from(p0[at]), i32::from(p1[at]));
+                    let sum = w0.weight * a + w1.weight * b + (1 << log2_wd);
+                    let off = (w0.offset + w1.offset + 1) >> 1;
+                    let expected = ((sum >> (log2_wd + 1)) + off).clamp(0, 255);
+                    assert_eq!(i32::from(bi[at]), expected, "{log2_wd} {w0:?} {w1:?}");
+                    let half = if log2_wd > 0 { 1 << (log2_wd - 1) } else { 0 };
+                    let expected = ((w0.weight * a + half) >> log2_wd) + w0.offset;
+                    assert_eq!(i32::from(uni[at]), expected.clamp(0, 255), "{w0:?}");
+                }
+            }
+        }
+    }
 }
